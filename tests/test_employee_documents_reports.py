@@ -10,6 +10,7 @@ from database.connection import Base
 from database.models import Permission, RolePermission, UserRole
 from services.document_service import (
     DocumentValidationError,
+    archive_document,
     get_document_content,
     list_documents,
     update_document_metadata,
@@ -104,6 +105,61 @@ def employee_session(tmp_path, authenticated_actor_factory):
         session.commit()
         yield session, employee, actor_context
     engine.dispose()
+
+
+def test_employee_document_metadata_and_classification_preserve_privacy(employee_session):
+    session, employee, admin = employee_session
+    for username, role in (("documents-manager", "Factory Manager"), ("documents-hr", "HR/Employee Manager")):
+        create_user(
+            session, actor_context=admin, username=username,
+            password="Test-document-role-2026!", full_name=role, role_names=[role],
+        )
+    manager = authenticate(session, "documents-manager", "Test-document-role-2026!")
+    hr = authenticate(session, "documents-hr", "Test-document-role-2026!")
+    content = b"%PDF-1.7\nPrivate employment record"
+    for linkage in ({}, {"related_entity_type": "Employee", "related_entity_id": employee.id}):
+        document = upload_document(
+            session, filename="private.pdf", content=content,
+            category="Employment Record", description="Confidential details",
+            actor_context=hr, **linkage,
+        )
+        file = Path(document.storage_path)
+        checksum = document.checksum_sha256
+        session.commit()
+        assert document.id not in {row.id for row in list_documents(session, actor_context=manager)}
+        with pytest.raises(AuthorizationError, match="Document not found or unavailable"):
+            get_document_content(session, document.id, actor_context=manager)
+        with pytest.raises(AuthorizationError, match="Document not found or unavailable"):
+            update_document_metadata(
+                session, document.id, category="General", description="Changed",
+                actor_context=manager,
+            )
+        with pytest.raises(AuthorizationError, match="Document not found or unavailable"):
+            archive_document(session, document.id, reason="Wrong role", actor_context=manager)
+        session.commit()
+        session.refresh(document)
+        assert (document.description, document.category, document.status) == (
+            "Confidential details", "Employment Record", "Active",
+        )
+        assert document.checksum_sha256 == checksum and file.read_bytes() == content
+        if not linkage:
+            with pytest.raises(DocumentValidationError, match="retain its private classification"):
+                update_document_metadata(session, document.id, category="General", actor_context=hr)
+        else:
+            update_document_metadata(session, document.id, category="General", actor_context=hr)
+            with pytest.raises(AuthorizationError, match="Document not found or unavailable"):
+                get_document_content(session, document.id, actor_context=manager)
+        update_document_metadata(
+            session, document.id, category="Training Certificate",
+            description="Authorized correction", actor_context=hr,
+        )
+        assert get_document_content(session, document.id, actor_context=hr)[1] == content
+        assert archive_document(
+            session, document.id, reason="Retired file", actor_context=hr,
+        ).status == "Archived"
+        assert document.checksum_sha256 == checksum and file.read_bytes() == content
+    logout(actor_context=manager)
+    logout(actor_context=hr)
 
 
 def test_employee_document_links_support_multiple_files_and_metadata(employee_session, tmp_path):

@@ -165,6 +165,17 @@ def create_account(
     return account
 
 
+def get_account_edit_fields(
+    session: Session, account_id: int, *, actor_context: ActorContext
+) -> tuple[str, str | None] | None:
+    require_permission(actor_context, "accounting.view", db_session=session)
+    require_permission(actor_context, "accounting.configure", db_session=session)
+    row = session.execute(
+        select(Account.name, Account.description).where(Account.id == account_id)
+    ).one_or_none()
+    return (row.name, row.description) if row is not None else None
+
+
 def update_account(
     session: Session, account_id: int, *, actor_context: ActorContext, **changes
 ) -> Account:

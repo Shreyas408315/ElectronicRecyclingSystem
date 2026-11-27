@@ -73,6 +73,18 @@ def list_expense_categories(
     return list(session.scalars(stmt.order_by(ExpenseCategory.name, ExpenseCategory.id)))
 
 
+def get_expense_category_edit_fields(
+    session: Session, category_id: int, *, actor_context: ActorContext
+) -> tuple[str, str | None] | None:
+    require_permission(actor_context, "expenses.view", db_session=session)
+    require_permission(actor_context, "expenses.manage", db_session=session)
+    row = session.execute(
+        select(ExpenseCategory.name, ExpenseCategory.description)
+        .where(ExpenseCategory.id == category_id)
+    ).one_or_none()
+    return (row.name, row.description) if row is not None else None
+
+
 def create_expense_category(
     session: Session, name: str, description: str | None = None, *,
     actor_context: ActorContext,

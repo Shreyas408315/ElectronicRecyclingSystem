@@ -222,7 +222,7 @@ def _sales_database_apis():
 
 def test_every_sales_database_api_requires_keyword_only_actor_context():
     apis = _sales_database_apis()
-    assert len(apis) == 40
+    assert len(apis) == 41
     for name, function in apis.items():
         signature = inspect.signature(function)
         parameter = signature.parameters.get("actor_context")

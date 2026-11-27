@@ -211,6 +211,7 @@ def test_roles_authorize_admin_and_deny_unprivileged_user():
         fake = ActorContext(admin_id, "admin", "fabricated", admin_context.issued_at, admin_context.database_identity)
         with pytest.raises(AuthorizationError):
             require_permission(fake, "users.manage", db_session=session)
+        session.commit()
         assert session.query(UserAuditEvent).filter_by(action="authorization_denied").count() == 1
 
 

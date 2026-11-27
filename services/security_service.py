@@ -6,6 +6,7 @@ The desktop client keeps only the authenticated user id in memory.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import secrets
 from functools import wraps
@@ -15,10 +16,12 @@ from datetime import datetime, timedelta
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, event, func, select
 from sqlalchemy.orm import Session
 
 from database.models import Permission, Role, RolePermission, User, UserAuditEvent, UserRole
+
+logger = logging.getLogger(__name__)
 
 
 class AuthenticationError(ValueError):
@@ -185,16 +188,28 @@ _trusted_sessions: dict[str, _TrustedSession] = {}
 AuthenticatedSession = ActorContext
 
 
+def _session_now() -> datetime:
+    return datetime.now()
+
+
 def _trusted_actor(context: ActorContext | None) -> ActorContext | None:
     if not isinstance(context, ActorContext):
         return None
     state = _trusted_sessions.get(context.session_id)
     if state is None or state.logged_out or state.context != context:
         return None
-    if datetime.now() - state.last_activity >= timedelta(minutes=context.timeout_minutes):
+    if _session_now() - state.last_activity >= timedelta(minutes=context.timeout_minutes):
         return None
-    state.last_activity = datetime.now()
     return context
+
+
+def record_session_activity(*, actor_context: ActorContext) -> bool:
+    """Refresh inactivity only at an authenticated user input boundary."""
+    actor = _trusted_actor(actor_context)
+    if actor is None:
+        return False
+    _trusted_sessions[actor.session_id].last_activity = _session_now()
+    return True
 
 
 def _database_identity(session: Session) -> str:
@@ -262,6 +277,38 @@ def _seed_security_catalogue(session: Session) -> None:
                 )
             )
     session.flush()
+    drift = _builtin_seed_drift(session)
+    if any(drift.values()):
+        logger.warning("Built-in RBAC catalogue drift preserved: %s", drift)
+
+
+def _builtin_seed_drift(session: Session) -> dict[str, list]:
+    """Inspect legacy catalogue differences without changing their meaning."""
+    stored = {
+        code: (module, action, description)
+        for code, module, action, description in session.execute(
+            select(Permission.code, Permission.module, Permission.action, Permission.description)
+        )
+    }
+    roles = dict(session.execute(select(Role.name, Role.is_system)).all())
+    grants = set(session.execute(
+        select(Role.name, Permission.code)
+        .select_from(RolePermission)
+        .join(Role, Role.id == RolePermission.role_id)
+        .join(Permission, Permission.id == RolePermission.permission_id)
+        .where(Role.name.in_(ROLE_MATRIX))
+    ).all())
+    expected = {(role, code) for role, codes in ROLE_MATRIX.items() for code in codes}
+    return {
+        "missing_permissions": sorted(set(PERMISSIONS) - set(stored)),
+        "retired_or_custom_permissions": sorted(set(stored) - set(PERMISSIONS)),
+        "permission_metadata_drift": sorted(
+            code for code in PERMISSIONS.keys() & stored.keys() if PERMISSIONS[code] != stored[code]
+        ),
+        "missing_grants": sorted(expected - grants),
+        "surplus_builtin_grants": sorted(grants - expected),
+        "non_system_builtin_names": sorted(name for name in ROLE_MATRIX if roles.get(name) is False),
+    }
 
 
 def needs_first_run_setup(session: Session) -> bool:
@@ -274,6 +321,48 @@ def _audit(session: Session, user_id: int | None, action: str, module: str, *, s
         before_values=json.dumps(before, default=str, sort_keys=True) if before is not None else None,
         after_values=json.dumps(after, default=str, sort_keys=True) if after is not None else None,
     ))
+
+
+_SECURITY_EVENTS = "pending_independent_security_events"
+
+
+def _queue_security_event(
+    session: Session, *, action: str, user_id: int | None = None,
+    source_type: str | None = None, source_id: int | None = None, details: dict | None = None,
+) -> None:
+    session.info.setdefault(_SECURITY_EVENTS, []).append({
+        "user_id": user_id, "action": action, "module": "Security",
+        "source_type": source_type, "source_id": source_id,
+        "after_values": json.dumps(details, sort_keys=True) if details else None,
+        "created_at": _session_now(),
+    })
+    # Some rejected attempts, such as an invalid login format, issued no SQL.
+    if not session.in_transaction():
+        _persist_security_events(session)
+
+
+def _persist_security_events(session: Session) -> None:
+    pending = session.info.pop(_SECURITY_EVENTS, [])
+    if not pending:
+        return
+    try:
+        bind = session.get_bind()
+        with bind.engine.begin() as connection:
+            for row in pending:
+                user_id = row["user_id"]
+                if user_id is not None and connection.scalar(
+                    select(User.id).where(User.id == user_id)
+                ) is None:
+                    row["user_id"] = None
+            connection.execute(UserAuditEvent.__table__.insert(), pending)
+    except Exception:
+        logger.exception("Could not persist %d independent security audit events", len(pending))
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _after_business_transaction(session, transaction):
+    if transaction.parent is None:
+        _persist_security_events(session)
 
 
 def create_first_administrator(session: Session, *, username: str, password: str, full_name: str, employee_id: int | None = None) -> UserSummary:
@@ -293,40 +382,55 @@ def create_first_administrator(session: Session, *, username: str, password: str
 
 
 def authenticate(session: Session, username: str, password: str, *, timeout_minutes: int = SESSION_TIMEOUT_MINUTES) -> ActorContext:
-    normalized_username = _username(username).lower()
+    try:
+        normalized_username = _username(username).lower()
+    except AuthenticationError:
+        _queue_security_event(session, action="authentication_failed")
+        raise AuthenticationError("Invalid username or password.") from None
     matching_users = session.scalars(
         select(User).where(func.lower(User.username) == normalized_username).limit(2)
     ).all()
     if len(matching_users) != 1:
+        _queue_security_event(session, action="authentication_failed")
         raise AuthenticationError("Invalid username or password.")
     user = matching_users[0]
     if not user.is_active:
+        _queue_security_event(session, action="authentication_failed")
         raise AuthenticationError("Invalid username or password.")
     try:
         valid = PASSWORD_HASHER.verify(user.password_hash, password)
     except (VerifyMismatchError, InvalidHashError):
         valid = False
     if not valid:
+        _queue_security_event(session, action="authentication_failed")
         raise AuthenticationError("Invalid username or password.")
     if PASSWORD_HASHER.check_needs_rehash(user.password_hash):
         user.password_hash = PASSWORD_HASHER.hash(password)
     user.last_login_at = datetime.now()
-    context = ActorContext(user.id, user.username, secrets.token_urlsafe(32), datetime.now(), _database_identity(session), timeout_minutes)
-    _trusted_sessions[context.session_id] = _TrustedSession(context, datetime.now())
+    now = _session_now()
+    context = ActorContext(user.id, user.username, secrets.token_urlsafe(32), now, _database_identity(session), timeout_minutes)
+    _trusted_sessions[context.session_id] = _TrustedSession(context, now)
     _current_session.set(context)
     _audit(session, user.id, "login", "Security", source_type="User", source_id=user.id)
     return context
 
 
-def logout(session: Session | None = None, *, actor_context: ActorContext | None = None) -> None:
-    state = actor_context or _current_session.get()
-    if session is not None and _trusted_actor(state) is not None:
-        _audit(session, state.user_id, "logout", "Security", source_type="User", source_id=state.user_id)
-    if state is not None:
-        trusted = _trusted_sessions.get(state.session_id)
-        if trusted:
-            trusted.logged_out = True
-    _current_session.set(None)
+def logout(session: Session | None = None, *, actor_context: ActorContext) -> None:
+    if not isinstance(actor_context, ActorContext):
+        return
+    trusted = _trusted_sessions.get(actor_context.session_id)
+    if trusted is None or trusted.context != actor_context or trusted.logged_out:
+        return
+    if session is not None:
+        if actor_context.database_identity != _database_identity(session):
+            raise AuthorizationError("The authenticated session belongs to a different database environment.")
+        _queue_security_event(
+            session, action="logout", user_id=actor_context.user_id,
+            source_type="User", source_id=actor_context.user_id,
+        )
+    trusted.logged_out = True
+    if _current_session.get() == actor_context:
+        _current_session.set(None)
 
 
 def current_user_id() -> int | None:
@@ -343,26 +447,42 @@ def is_session_locked() -> bool:
     return _trusted_actor(_current_session.get()) is None
 
 
-def require_permission(actor_context: ActorContext | None, permission_code: str, *, db_session: Session) -> User:
-    """Validate a trusted actor against the business operation's DB session."""
+def _authenticated_user(actor_context: ActorContext | None, db_session: Session) -> tuple[ActorContext, User]:
     actor = _trusted_actor(actor_context)
     if actor is None:
         raise AuthorizationError("Sign in is required.")
     if actor.database_identity != _database_identity(db_session):
         raise AuthorizationError("The authenticated session belongs to a different database environment.")
-    user = db_session.get(User, actor.user_id)
+    with db_session.no_autoflush:
+        user = db_session.get(User, actor.user_id)
     if user is None or not user.is_active:
         raise AuthorizationError("The current user is inactive or unavailable.")
-    allowed = db_session.scalar(
-        select(Permission.id)
-        .join(RolePermission, RolePermission.permission_id == Permission.id)
-        .join(UserRole, UserRole.role_id == RolePermission.role_id)
-        .where(UserRole.user_id == actor.user_id, Permission.code == permission_code)
-        .limit(1)
-    )
-    if allowed is None:
-        _audit(db_session, actor.user_id, "authorization_denied", "Security", after={"permission": permission_code})
-        db_session.flush()
+    return actor, user
+
+
+def _has_grant(db_session: Session, user_id: int, permission_code: str) -> bool:
+    with db_session.no_autoflush:
+        return db_session.scalar(
+            select(Permission.id)
+            .join(RolePermission, RolePermission.permission_id == Permission.id)
+            .join(UserRole, UserRole.role_id == RolePermission.role_id)
+            .where(UserRole.user_id == user_id, Permission.code == permission_code)
+            .limit(1)
+        ) is not None
+
+
+def require_permission(
+    actor_context: ActorContext | None, permission_code: str, *, db_session: Session,
+    source_type: str = "Permission", source_id: int | None = None,
+) -> User:
+    """Authorize an operation and queue a durable event for denied grants."""
+    actor, user = _authenticated_user(actor_context, db_session)
+    if not _has_grant(db_session, actor.user_id, permission_code):
+        _queue_security_event(
+            db_session, action="authorization_denied", user_id=actor.user_id,
+            source_type=source_type, source_id=source_id,
+            details={"permission": permission_code},
+        )
         raise AuthorizationError(f"Permission required: {permission_code}.")
     return user
 
@@ -371,10 +491,10 @@ def actor_has_permission(
     actor_context: ActorContext | None, permission_code: str, *, db_session: Session
 ) -> bool:
     try:
-        require_permission(actor_context, permission_code, db_session=db_session)
+        actor, _ = _authenticated_user(actor_context, db_session)
+        return _has_grant(db_session, actor.user_id, permission_code)
     except AuthorizationError:
         return False
-    return True
 
 
 def protect_service_module(namespace: dict, *, view_permission: str, change_permission: str, report_permission: str | None = None) -> None:
@@ -414,18 +534,11 @@ def change_password(
     current_password: str,
     new_password: str,
 ) -> None:
-    actor = _trusted_actor(actor_context)
-    if actor is None:
-        raise AuthorizationError("Sign in is required.")
-    if actor.database_identity != _database_identity(session):
-        raise AuthorizationError("The authenticated session belongs to a different database environment.")
-    user = session.get(User, user_id)
-    if user is None or not user.is_active:
-        raise AuthenticationError("User is not available.")
-    credential_user = user
+    actor, credential_user = _authenticated_user(actor_context, session)
     if actor.user_id != user_id:
         credential_user = require_permission(
-            actor_context, "users.manage", db_session=session
+            actor_context, "users.manage", db_session=session,
+            source_type="User", source_id=user_id,
         )
     try:
         valid = PASSWORD_HASHER.verify(
@@ -435,6 +548,9 @@ def change_password(
         valid = False
     if not valid:
         raise AuthenticationError("Current password is incorrect.")
+    user = credential_user if actor.user_id == user_id else session.get(User, user_id)
+    if user is None or not user.is_active:
+        raise AuthenticationError("User is not available.")
     validate_password_strength(new_password)
     user.password_hash = PASSWORD_HASHER.hash(new_password)
     user.password_changed_at = datetime.now()
@@ -446,6 +562,7 @@ def change_password(
     for state in _trusted_sessions.values():
         if (
             state.context.user_id == user_id
+            and state.context.database_identity == actor.database_identity
             and state.context.session_id != actor.session_id
         ):
             state.logged_out = True

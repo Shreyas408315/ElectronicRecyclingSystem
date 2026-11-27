@@ -26,10 +26,8 @@ from PySide6.QtWidgets import (
     QWidget,
     QHeaderView,
 )
-from sqlalchemy import select
-
+from ui.widgets import BoundedDialog, DataGrid, scroll_form_body
 from database.connection import get_db
-from database.models import Customer, Supplier
 from services.customer_receipt_service import (
     PaymentValidationError,
     apply_customer_advance,
@@ -43,13 +41,16 @@ from services.customer_receipt_service import (
     update_customer_receipt,
     void_customer_receipt,
 )
-from services.payment_common import PAYMENT_METHODS, ZERO
+from services.payment_common import (
+    PAYMENT_METHODS, ZERO, get_payment_allocation_labels,
+    list_payment_account_labels, list_payment_party_choices,
+)
 from services.security_service import (
+    actor_has_permission,
     AuthorizationError,
     current_actor_context,
     require_permission,
 )
-from services.settings_service import get_active_payment_accounts
 from services.payment_report_service import (
     generate_customer_receipt_pdf,
     generate_payment_excel_report,
@@ -82,14 +83,8 @@ def _actor_context():
 
 
 def _has_permission(permission_code: str) -> bool:
-    try:
-        with get_db() as db:
-            require_permission(
-                _actor_context(), permission_code, db_session=db
-            )
-        return True
-    except AuthorizationError:
-        return False
+    with get_db() as session:
+        return actor_has_permission(current_actor_context(), permission_code, db_session=session)
 
 
 def _qt_date(value: date | None) -> str:
@@ -100,7 +95,7 @@ def _decimal_text(value: Decimal | None) -> str:
     return f"{value or Decimal('0.00'):.2f}"
 
 
-class PaymentEntryDialog(QDialog):
+class PaymentEntryDialog(BoundedDialog):
     def __init__(
         self,
         parent=None,
@@ -125,7 +120,7 @@ class PaymentEntryDialog(QDialog):
         root = QVBoxLayout(self)
         form = QFormLayout()
         self.party = QComboBox()
-        self.party.setMinimumWidth(360)
+        self.party.setMinimumWidth(180)
         self.day = QDateEdit()
         self.day.setCalendarPopup(True)
         self.day.setDisplayFormat("dd-MMM-yyyy")
@@ -150,7 +145,7 @@ class PaymentEntryDialog(QDialog):
         form.addRow("Notes", self.notes)
         root.addLayout(form)
 
-        self.allocations = QTableWidget(0, 7)
+        self.allocations = DataGrid(0, 7)
         self.allocations.setHorizontalHeaderLabels([
             "Target", "Date", "Due date", "Total (₹)", "Previously paid (₹)",
             "Outstanding (₹)", "Allocate (₹)",
@@ -161,10 +156,12 @@ class PaymentEntryDialog(QDialog):
         self.allocations.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         for column in range(3, 7):
             self.allocations.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
-        root.addWidget(QLabel(
+        allocation_note = QLabel(
             "Leave allocation at 0.00 to retain the amount as an explicit customer advance "
             "or supplier advance. Existing advances are never applied automatically."
-        ))
+        )
+        allocation_note.setWordWrap(True)
+        root.addWidget(allocation_note)
         root.addWidget(self.allocations)
         self.totals = QLabel("Allocated: ₹ 0.00 | Unallocated advance: ₹ 0.00")
         root.addWidget(self.totals)
@@ -183,35 +180,24 @@ class PaymentEntryDialog(QDialog):
         buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+        scroll_form_body(root)
         self.amount.textChanged.connect(self._update_totals)
         self.allocations.itemChanged.connect(self._update_totals)
         self.party.currentIndexChanged.connect(self._load_targets)
 
         actor_context = _actor_context()
         with get_db() as db:
-            require_permission(
-                actor_context,
-                "receipts.view" if customer_side else "supplier_payments.view",
-                db_session=db,
+            parties = list_payment_party_choices(
+                db, customer_side=customer_side, actor_context=actor_context,
             )
-            parties = db.scalars(
-                select(Customer if customer_side else Supplier).order_by(
-                    Customer.customer_name if customer_side else Supplier.business_name
-                )
-            ).all()
-            payment_accounts = get_active_payment_accounts(
-                db, actor_context=actor_context
+            payment_accounts = list_payment_account_labels(
+                db, customer_side=customer_side, actor_context=actor_context,
             )
-        self.bank.addItems([account.display_name for account in payment_accounts])
+        self.bank.addItems(payment_accounts)
         self.bank.setCurrentIndex(-1)
         self.bank.setEditText("")
-        for party in parties:
-            display = (
-                f"{party.customer_code} — {party.customer_name}"
-                if customer_side
-                else f"{party.supplier_code} — {party.business_name}"
-            )
-            self.party.addItem(display, party.id)
+        for party_id, code, name in parties:
+            self.party.addItem(f"{code} — {name}", party_id)
 
         if existing:
             self.party.setCurrentIndex(max(0, self.party.findData(existing["party_id"])))
@@ -228,15 +214,26 @@ class PaymentEntryDialog(QDialog):
 
     def _load_targets(self, *_args):
         try:
+            prefix = "receipts" if self.customer_side else "supplier_payments"
+            if not _has_permission(f"{prefix}.manage"):
+                raise AuthorizationError(f"Permission required: {prefix}.manage.")
             self._load_targets_authorized()
         except AuthorizationError as exc:
-            self.targets = []
-            self.allocations.setRowCount(0)
-            self.save_button.setEnabled(False)
-            self.access_warning.setText(
-                f"Payment allocation data is unavailable: {exc}"
-            )
-            self._update_totals()
+            self._clear_draft_data(exc)
+
+    def _clear_draft_data(self, error):
+        self.targets = []
+        self.existing = None
+        self.party.blockSignals(True)
+        self.party.clear()
+        self.party.blockSignals(False)
+        self.allocations.setRowCount(0)
+        self.bank.clear()
+        for field in (self.amount, self.reference, self.cheque, self.notes):
+            field.clear()
+        self._update_totals()
+        self.save_button.setEnabled(False)
+        self.access_warning.setText(f"Permission denied: {error}")
 
     def _load_targets_authorized(self):
         party_id = self.party.currentData()
@@ -371,6 +368,15 @@ class PaymentEntryDialog(QDialog):
 
     def _validate_and_accept(self):
         try:
+            with get_db() as db:
+                actor = _actor_context()
+                prefix = "receipts" if self.customer_side else "supplier_payments"
+                require_permission(actor, f"{prefix}.view", db_session=db)
+                require_permission(actor, f"{prefix}.manage", db_session=db)
+        except AuthorizationError as exc:
+            self._clear_draft_data(exc)
+            return
+        try:
             amount = Decimal(self.amount.text() or "0")
             if amount <= 0:
                 raise PaymentValidationError("Payment amount must be greater than zero.")
@@ -397,7 +403,7 @@ class PaymentEntryDialog(QDialog):
         }, self._allocation_payload())
 
 
-class PaymentDetailDialog(QDialog):
+class PaymentDetailDialog(BoundedDialog):
     def __init__(self, parent, *, customer_side: bool, transaction_id: int):
         super().__init__(parent)
         self.customer_side = customer_side
@@ -441,17 +447,16 @@ class PaymentDetailDialog(QDialog):
             )
             heading.setWordWrap(True)
             layout.addWidget(heading)
-            table = QTableWidget(len(transaction.allocations), 5)
+            table = DataGrid(len(transaction.allocations), 5)
             table.setHorizontalHeaderLabels(["Target", "Type", "Date", "Amount", "Source"])
+            allocation_labels = get_payment_allocation_labels(
+                db, transaction_id, customer_side=customer_side, actor_context=_actor_context(),
+            )
             for row, allocation in enumerate(transaction.allocations):
                 if customer_side and allocation.invoice_id:
-                    from database.models import SalesInvoice
-                    target = db.get(SalesInvoice, allocation.invoice_id)
-                    target_label = target.invoice_code if target else "Invoice"
+                    target_label = allocation_labels.get(allocation.id, "Invoice")
                 elif not customer_side and allocation.purchase_id:
-                    from database.models import Purchase
-                    target = db.get(Purchase, allocation.purchase_id)
-                    target_label = target.purchase_code if target else "Purchase"
+                    target_label = allocation_labels.get(allocation.id, "Purchase")
                 else:
                     target_label = "Opening Balance"
                 values = [
@@ -474,11 +479,6 @@ class PaymentDetailDialog(QDialog):
         self.advance_button = QPushButton("Apply Advance")
         self.pdf_button = QPushButton("Export PDF")
         self.close_button = QPushButton("Close")
-        self.post_button.setVisible(self.status == "Draft")
-        self.void_button.setVisible(self.status == "Posted")
-        self.advance_button.setVisible(
-            self.status == "Posted" and self.unallocated_amount > Decimal("0.00")
-        )
         permission_prefix = "receipts" if customer_side else "supplier_payments"
         self.post_button.setVisible(
             self.status == "Draft" and _has_permission(f"{permission_prefix}.post")
@@ -491,6 +491,7 @@ class PaymentDetailDialog(QDialog):
             and self.unallocated_amount > Decimal("0.00")
             and _has_permission(f"{permission_prefix}.post")
         )
+        self.pdf_button.setEnabled(self.status != "Draft" and _has_permission("settings.view"))
         self.post_button.clicked.connect(self._post)
         self.void_button.clicked.connect(self._void)
         self.advance_button.clicked.connect(self._apply_advance)
@@ -503,6 +504,15 @@ class PaymentDetailDialog(QDialog):
         buttons.addStretch()
         buttons.addWidget(self.close_button)
         layout.addLayout(buttons)
+
+    def _permission_denied(self, error):
+        self.setWindowTitle("Payment Details")
+        for label in self.findChildren(QLabel):
+            label.clear()
+        for table in self.findChildren(QTableWidget):
+            table.setRowCount(0)
+        self.reject()
+        QMessageBox.warning(self.parentWidget(), "Permission denied", str(error))
 
     def _post(self):
         title = "Post receipt" if self.customer_side else "Post supplier payment"
@@ -522,6 +532,8 @@ class PaymentDetailDialog(QDialog):
                         db, self.transaction_id, actor_context=_actor_context()
                     )
             self.accept()
+        except AuthorizationError as exc:
+            self._permission_denied(exc)
         except Exception as exc:
             QMessageBox.critical(self, "Could not post transaction", str(exc))
 
@@ -548,6 +560,8 @@ class PaymentDetailDialog(QDialog):
                         actor_context=_actor_context(),
                     )
             self.accept()
+        except AuthorizationError as exc:
+            self._permission_denied(exc)
         except Exception as exc:
             QMessageBox.critical(self, "Could not void transaction", str(exc))
 
@@ -570,6 +584,8 @@ class PaymentDetailDialog(QDialog):
                         actor_context=_actor_context(),
                     )
             QMessageBox.information(self, "PDF created", f"Saved to:\n{path}")
+        except AuthorizationError as exc:
+            self._permission_denied(exc)
         except Exception as exc:
             QMessageBox.critical(self, "Could not create PDF", str(exc))
 
@@ -581,7 +597,7 @@ class PaymentDetailDialog(QDialog):
                 advance_amount=self.unallocated_amount,
             )
         except AuthorizationError as exc:
-            QMessageBox.warning(self, "Payment data unavailable", str(exc))
+            self._permission_denied(exc)
             return
         if dialog.exec() != QDialog.Accepted:
             return
@@ -599,11 +615,13 @@ class PaymentDetailDialog(QDialog):
                         actor_context=_actor_context(),
                     )
             self.accept()
+        except AuthorizationError as exc:
+            self._permission_denied(exc)
         except Exception as exc:
             QMessageBox.critical(self, "Could not apply advance", str(exc))
 
 
-class AdvanceAllocationDialog(QDialog):
+class AdvanceAllocationDialog(BoundedDialog):
     def __init__(
         self,
         parent,
@@ -736,27 +754,6 @@ class PaymentRegisterTab(QWidget):
             "All customers" if customer_side else "All suppliers", None
         )
         self.access_error = None
-        try:
-            actor_context = _actor_context()
-            with get_db() as db:
-                require_permission(
-                    actor_context,
-                    "receipts.view" if customer_side else "supplier_payments.view",
-                    db_session=db,
-                )
-                parties = db.scalars(
-                    select(Customer if customer_side else Supplier).order_by(
-                        Customer.customer_name if customer_side else Supplier.business_name
-                    )
-                ).all()
-        except AuthorizationError as exc:
-            self.access_error = str(exc)
-            parties = []
-        for party in parties:
-            self.party_filter.addItem(
-                f"{party.customer_name}" if customer_side else party.business_name,
-                party.id,
-            )
         self.party_filter.currentIndexChanged.connect(self.load_data)
         self.status_filter = QComboBox()
         self.status_filter.addItems(["ALL", "Draft", "Posted", "Voided"])
@@ -783,7 +780,7 @@ class PaymentRegisterTab(QWidget):
         self.end_date.dateChanged.connect(self.load_data)
         layout.addLayout(filters)
 
-        self.table = QTableWidget(0, 9)
+        self.table = DataGrid(0, 9)
         self.table.setHorizontalHeaderLabels([
             "ID", "Customer" if customer_side else "Supplier", "Date", "Amount (₹)",
             "Allocated (₹)", "Advance (₹)", "Method", "Reference", "Status",
@@ -826,25 +823,7 @@ class PaymentRegisterTab(QWidget):
         self.view_button.clicked.connect(self._view)
         self.export_pdf_button.clicked.connect(self._export_pdf)
         self.export_excel_button.clicked.connect(self._export_excel)
-        permission_prefix = "receipts" if customer_side else "supplier_payments"
-        self.create_button.setEnabled(
-            not self.access_error
-            and _has_permission(f"{permission_prefix}.manage")
-        )
-        self.edit_button.setEnabled(
-            not self.access_error
-            and _has_permission(f"{permission_prefix}.manage")
-        )
-        self.export_pdf_button.setEnabled(
-            not self.access_error
-            and _has_permission("receipts.view")
-            and _has_permission("supplier_payments.view")
-        )
-        self.export_excel_button.setEnabled(
-            not self.access_error
-            and _has_permission("receipts.view")
-            and _has_permission("supplier_payments.view")
-        )
+        self.table.itemSelectionChanged.connect(self._update_selected_actions)
         self.load_data()
 
     def _date(self, control: QDateEdit) -> date | None:
@@ -854,18 +833,33 @@ class PaymentRegisterTab(QWidget):
     def load_data(self, *_args):
         if self._loading:
             return
-        if self.access_error:
-            self.table.setRowCount(0)
-            for label in self.metric_labels.values():
-                label.clear()
-            self.access_warning.setText(
-                f"Payment data is unavailable: {self.access_error}"
-            )
-            return
         self._loading = True
         try:
             start_date, end_date = self._date(self.start_date), self._date(self.end_date)
             with get_db() as db:
+                actor = _actor_context()
+                prefix = "receipts" if self.customer_side else "supplier_payments"
+                if not actor_has_permission(actor, f"{prefix}.view", db_session=db):
+                    raise AuthorizationError(f"Permission required: {prefix}.view.")
+                self.access_error = None
+                self._can_manage = actor_has_permission(actor, f"{prefix}.manage", db_session=db)
+                can_export = (
+                    actor_has_permission(actor, "receipts.view", db_session=db)
+                    and actor_has_permission(actor, "supplier_payments.view", db_session=db)
+                )
+                self.create_button.setEnabled(self._can_manage)
+                self.export_pdf_button.setEnabled(can_export)
+                self.export_excel_button.setEnabled(can_export)
+                self.access_warning.clear()
+                selected_party = self.party_filter.currentData()
+                parties = list_payment_party_choices(db, customer_side=self.customer_side, actor_context=actor)
+                self.party_filter.blockSignals(True)
+                self.party_filter.clear()
+                self.party_filter.addItem("All customers" if self.customer_side else "All suppliers", None)
+                for party_id, _code, name in parties:
+                    self.party_filter.addItem(name, party_id)
+                self.party_filter.setCurrentIndex(max(0, self.party_filter.findData(selected_party)))
+                self.party_filter.blockSignals(False)
                 if self.customer_side:
                     dashboard = get_customer_receipt_dashboard(
                         db, actor_context=_actor_context(),
@@ -933,6 +927,10 @@ class PaymentRegisterTab(QWidget):
                         self.table.setItem(row_index, column, item)
         except AuthorizationError as exc:
             self.table.setRowCount(0)
+            self.party_filter.blockSignals(True)
+            self.party_filter.clear()
+            self.party_filter.blockSignals(False)
+            self._can_manage = False
             for label in self.metric_labels.values():
                 label.clear()
             self.access_error = str(exc)
@@ -944,7 +942,6 @@ class PaymentRegisterTab(QWidget):
             self.access_warning.setText(
                 f"Payment data is unavailable: {exc}"
             )
-            QMessageBox.warning(self, "Payment register unavailable", str(exc))
         except Exception as exc:
             self.table.setRowCount(0)
             for label in self.metric_labels.values():
@@ -955,18 +952,28 @@ class PaymentRegisterTab(QWidget):
             QMessageBox.critical(self, "Could not load payment register", str(exc))
         finally:
             self._loading = False
+            self._update_selected_actions()
+
+    def _update_selected_actions(self):
+        item = self.table.item(self.table.currentRow(), 8)
+        selected = not self.access_error and item is not None and self._selected_id() is not None
+        self.view_button.setEnabled(selected)
+        self.edit_button.setEnabled(
+            selected and getattr(self, "_can_manage", False) and item.text() == "Draft"
+        )
 
     def _selected_id(self) -> int | None:
-        row = self.table.currentRow()
-        item = self.table.item(row, 0) if row >= 0 else None
+        rows = self.table.selectionModel().selectedRows()
+        item = self.table.item(rows[0].row(), 0) if rows else None
         return item.data(Qt.UserRole) if item else None
 
     def _create(self):
-        dialog = PaymentEntryDialog(self, customer_side=self.customer_side)
-        if dialog.exec() != QDialog.Accepted:
-            return
-        payload, allocations = dialog.payload()
         try:
+            self._require_draft_access()
+            dialog = PaymentEntryDialog(self, customer_side=self.customer_side)
+            if dialog.exec() != QDialog.Accepted:
+                return
+            payload, allocations = dialog.payload()
             with get_db() as db:
                 if self.customer_side:
                     create_customer_receipt(
@@ -977,6 +984,9 @@ class PaymentRegisterTab(QWidget):
                         db, payload, allocations, actor_context=_actor_context()
                     )
             self.load_data()
+        except AuthorizationError as exc:
+            self.load_data()
+            QMessageBox.warning(self, "Permission denied", str(exc))
         except Exception as exc:
             QMessageBox.critical(self, "Could not save draft", str(exc))
 
@@ -986,6 +996,7 @@ class PaymentRegisterTab(QWidget):
             QMessageBox.information(self, "Select a record", "Select a draft transaction to edit.")
             return
         try:
+            self._require_draft_access()
             with get_db() as db:
                 transaction = (
                     get_customer_receipt_by_id(
@@ -1026,8 +1037,18 @@ class PaymentRegisterTab(QWidget):
                         actor_context=_actor_context(),
                     )
             self.load_data()
+        except AuthorizationError as exc:
+            self.load_data()
+            QMessageBox.warning(self, "Permission denied", str(exc))
         except Exception as exc:
             QMessageBox.critical(self, "Could not edit draft", str(exc))
+
+    def _require_draft_access(self):
+        prefix = "receipts" if self.customer_side else "supplier_payments"
+        actor = _actor_context()
+        with get_db() as db:
+            require_permission(actor, f"{prefix}.view", db_session=db)
+            require_permission(actor, f"{prefix}.manage", db_session=db)
 
     def _view(self):
         transaction_id = self._selected_id()

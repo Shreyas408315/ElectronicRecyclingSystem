@@ -201,6 +201,7 @@ def test_role_without_purchase_post_is_denied_before_reads_or_mutations(
             session.scalar(select(func.count(model.id))) == initial_counts[model]
             for model in initial_counts
         )
+        session.commit()
         assert session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == clerk.id,
@@ -291,6 +292,7 @@ def test_create_purchase_requires_trusted_actor_and_protected_supplier_permissio
         assert supplier_queries == []
         assert session.scalar(select(Purchase.id)) is None
         assert session.scalar(select(PurchaseItem.id)) is None
+        session.commit()
         assert session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == procurement.id,

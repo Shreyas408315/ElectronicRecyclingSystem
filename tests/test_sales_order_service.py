@@ -11,11 +11,16 @@ from database.models import (
     Customer,
     InventoryItem,
     SalesOrderFulfilment,
+    SalesOrderFulfilmentItem,
     SalesOrderReservation,
     StockMovement,
 )
 from services.customer_service import create_customer
-from services.inventory_service import InventoryValidationError, create_inventory_item, record_stock_movement
+from services.inventory_service import (
+    InventoryValidationError, create_inventory_item, record_sales_dispatch_movement,
+    record_stock_movement,
+)
+from services.security_service import AuthorizationError
 from services.sales_order_report_service import (
     generate_order_confirmation_pdf,
     generate_sales_order_excel_report,
@@ -103,6 +108,55 @@ def _payload(customer, item, quantity="3"):
             "tax_rate": "18",
         }],
     }
+
+
+def test_dispatch_movement_rejects_unverified_order_line_item_quantity_and_state(db_session):
+    session = db_session
+    actor = session.info["actor_context"]
+    customer = _create_customer(session)
+    item = _create_inventory(session)
+    payload = _payload(customer, item, quantity="4")
+    order = create_draft_order(
+        session, payload["header"], payload["items"], actor_context=actor
+    )
+    confirm_sales_order(session, order.id, actor_context=actor)
+    line = order.items[0]
+    finished = fulfil_sales_order(
+        session, order.id, {line.id: "1"}, idempotency_key="bound-fulfilment",
+        actor_context=actor,
+    )
+    fulfilment_line = session.scalar(select(SalesOrderFulfilmentItem).where(
+        SalesOrderFulfilmentItem.fulfilment_id == finished.id
+    ))
+    session.commit()
+    state = (item.quantity_available, item.reserved_quantity, item.total_weight, line.quantity_fulfilled)
+    stock_ids = session.scalars(select(StockMovement.id).order_by(StockMovement.id)).all()
+    reserve_ids = session.scalars(select(SalesOrderReservation.id).order_by(SalesOrderReservation.id)).all()
+    valid = dict(
+        reference_id=finished.id, sales_order_id=order.id, fulfilment_item_id=fulfilment_line.id,
+        movement_date=finished.fulfilment_date, reason="Test movement", remarks="",
+        user_responsible=None, actor_context=actor,
+    )
+    for invalid, item_id, quantity, message in (
+        ({"reference_id": -1}, item.id, "1", "does not match"),
+        ({"sales_order_id": -1}, item.id, "1", "does not match"),
+        ({}, -1, "1", "does not match"),
+        ({"fulfilment_item_id": -1}, item.id, "1", "does not match"),
+        ({}, item.id, "2", "quantity"),
+        ({}, item.id, "1", "already recorded"),
+    ):
+        with pytest.raises(InventoryValidationError, match=message):
+            record_sales_dispatch_movement(session, item_id, quantity, **(valid | invalid))
+    with pytest.raises(AuthorizationError):
+        record_sales_dispatch_movement(session, item.id, "1", **(valid | {"actor_context": None}))
+    order.status = "Cancelled"
+    session.flush()
+    with pytest.raises(InventoryValidationError, match="not eligible"):
+        record_sales_dispatch_movement(session, item.id, "1", **valid)
+    session.rollback()
+    assert (item.quantity_available, item.reserved_quantity, item.total_weight, line.quantity_fulfilled) == state
+    assert session.scalars(select(StockMovement.id).order_by(StockMovement.id)).all() == stock_ids
+    assert session.scalars(select(SalesOrderReservation.id).order_by(SalesOrderReservation.id)).all() == reserve_ids
 
 
 def test_draft_creation_decimal_totals_snapshots_and_sequential_codes(db_session):

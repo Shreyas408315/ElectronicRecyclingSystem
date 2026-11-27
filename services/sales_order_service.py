@@ -765,20 +765,6 @@ def fulfil_sales_order(
             item = session.get(InventoryItem, line.inventory_item_id)
             if not item:
                 raise SalesOrderValidationError("A reserved inventory item no longer exists.")
-            from services.inventory_service import record_sales_dispatch_movement
-
-            record_sales_dispatch_movement(
-                session,
-                item.id,
-                quantity,
-                reference_id=fulfilment.id,
-                movement_date=fulfilment.fulfilment_date,
-                reason=clean_string(remarks) or "Sales order fulfilment",
-                remarks=f"Dispatched for sales order {order.order_code}",
-                user_responsible=responsible_user,
-                actor_context=actor_context,
-            )
-            line.quantity_fulfilled = (line.quantity_fulfilled or ZERO) + quantity
             fulfilment_item = SalesOrderFulfilmentItem(
                 fulfilment_id=fulfilment.id,
                 sales_order_item_id=line.id,
@@ -793,8 +779,23 @@ def fulfil_sales_order(
             )
             session.add(fulfilment_item)
             session.flush()
+            from services.inventory_service import record_sales_dispatch_movement
+
+            record_sales_dispatch_movement(
+                session,
+                item.id,
+                quantity,
+                reference_id=fulfilment.id,
+                sales_order_id=order.id,
+                fulfilment_item_id=fulfilment_item.id,
+                movement_date=fulfilment.fulfilment_date,
+                reason=clean_string(remarks) or "Sales order fulfilment",
+                remarks=f"Dispatched for sales order {order.order_code}",
+                user_responsible=responsible_user,
+                actor_context=actor_context,
+            )
+            line.quantity_fulfilled = (line.quantity_fulfilled or ZERO) + quantity
             fulfilment_items.append(fulfilment_item)
-            session.flush()
             _record_reservation_event(
                 session, order, line, "DISPATCH", quantity,
                 f"Dispatched under fulfilment {fulfilment.fulfilment_code}",

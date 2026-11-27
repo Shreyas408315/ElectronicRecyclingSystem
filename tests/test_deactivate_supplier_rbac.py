@@ -108,6 +108,7 @@ def test_deactivate_supplier_denials_audit_and_reject_lifecycle_contexts(authent
         clerk_context = authenticate(session, "deactivate-clerk", "Deactivate-clerk-password-2026!")
         with pytest.raises(AuthorizationError):
             deactivate_supplier(session, supplier_id, actor_context=clerk_context)
+        session.commit()
         assert session.query(UserAuditEvent).filter_by(
             user_id=clerk.id, action="authorization_denied", module="Security"
         ).count() == 1
@@ -134,6 +135,7 @@ def test_deactivate_supplier_denials_audit_and_reject_lifecycle_contexts(authent
         session.commit()
         with pytest.raises(AuthorizationError):
             deactivate_supplier(session, supplier_id, actor_context=revoked_context)
+        session.commit()
         assert session.query(UserAuditEvent).filter_by(
             user_id=revoked.id, action="authorization_denied", module="Security"
         ).count() == 1

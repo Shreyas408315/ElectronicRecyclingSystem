@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
     QDialog,
 )
+from ui.widgets import BoundedDialog
 
 from database.connection import get_db
 from database.models import Customer
@@ -35,7 +36,7 @@ from services.customer_service import (
 )
 
 
-class CustomerFormDialog(QDialog):
+class CustomerFormDialog(BoundedDialog):
     customer_saved = Signal(int)
 
     def __init__(self, parent=None, customer: Customer | None = None):

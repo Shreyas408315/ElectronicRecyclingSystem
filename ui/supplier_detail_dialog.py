@@ -4,8 +4,9 @@ from PySide6.QtWidgets import (
     QGridLayout, QGroupBox, QWidget, QTableWidget,
     QTableWidgetItem, QHeaderView, QFrame, QMessageBox, QTabWidget
 )
+from ui.widgets import BoundedDialog, DataGrid
 from database.connection import get_db
-from database.models import Supplier
+from services.purchase_service import list_supplier_purchase_history
 from services.supplier_service import (
     deactivate_supplier,
     reactivate_supplier,
@@ -18,17 +19,18 @@ from services.supplier_payment_service import (
     list_supplier_payments,
 )
 from utils.validators import format_currency
-from services.security_service import AuthorizationError, current_actor_context
+from services.security_service import (
+    AuthorizationError, actor_has_permission, current_actor_context, require_permission,
+)
 
 
-class SupplierDetailDialog(QDialog):
+class SupplierDetailDialog(BoundedDialog):
     """Dialog showing comprehensive supplier details, ledger balances, and purchase history."""
     supplier_modified = Signal(int)
 
     def __init__(self, parent=None, supplier_id: int = 0):
         super().__init__(parent)
         self.supplier_id = supplier_id
-        self.supplier: Supplier | None = None
         self.supplier_purchases = []
         self.total_outstanding_balance = 0.0
 
@@ -41,91 +43,81 @@ class SupplierDetailDialog(QDialog):
         self._populate_data()
 
     def _load_supplier(self):
+        self.supplier_data = None
         self.access_error = None
+        self.can_manage_supplier = False
+        self.can_view_purchases = False
+        self.can_view_payments = False
+        self.supplier_purchases = []
+        self.supplier_payment_data = []
+        self.supplier_statement_data = []
+        self.financial_summary = {}
+        self.total_outstanding_balance = None
+        actor = current_actor_context()
         try:
-            self._load_supplier_authorized()
+            with get_db() as db:
+                supplier = get_supplier_by_id(db, self.supplier_id, actor_context=actor)
+                if supplier is None:
+                    return
+                self.supplier_data = {
+                    key: getattr(supplier, key)
+                    for key in (
+                        "id", "supplier_code", "business_name", "contact_person",
+                        "phone", "alternate_phone", "email", "address", "city", "state",
+                        "pin_code", "gstin", "opening_balance", "remarks", "is_active",
+                        "created_at", "updated_at",
+                    )
+                }
+                self.can_manage_supplier = actor_has_permission(actor, "suppliers.manage", db_session=db)
         except AuthorizationError as error:
             self.access_error = str(error)
-            self.supplier_data = None
-            self.supplier_purchases = []
-            self.supplier_payment_data = []
-            self.supplier_statement_data = []
-            self.financial_summary = {}
-            self.total_outstanding_balance = 0.0
+            return
 
-    def _load_supplier_authorized(self):
         with get_db() as db:
-            actor_context = current_actor_context()
-            s = get_supplier_by_id(db, self.supplier_id, actor_context=actor_context)
-            if s:
-                self.supplier_data = {
-                    "id": s.id,
-                    "supplier_code": s.supplier_code,
-                    "business_name": s.business_name,
-                    "contact_person": s.contact_person,
-                    "phone": s.phone,
-                    "alternate_phone": s.alternate_phone,
-                    "email": s.email,
-                    "address": s.address,
-                    "city": s.city,
-                    "state": s.state,
-                    "pin_code": s.pin_code,
-                    "gstin": s.gstin,
-                    "opening_balance": s.opening_balance,
-                    "remarks": s.remarks,
-                    "is_active": s.is_active,
-                    "created_at": s.created_at,
-                    "updated_at": s.updated_at,
-                }
-                self.financial_summary = get_supplier_financial_summary(
-                    db, self.supplier_id, actor_context=actor_context
-                )
-                self.total_outstanding_balance = self.financial_summary["total_outstanding_payables"]
-                balance_by_id = {
-                    row["purchase"].id: row
-                    for row in self.financial_summary["purchase_balances"]
-                }
-                self.supplier_purchases = [
-                    {
-                        "id": p.id,
-                        "code": p.purchase_code,
-                        "date": p.purchase_date,
-                        "items_summary": ", ".join(f"{it.quantity}x {it.appliance_category}" for it in p.items),
-                        "total_amount": p.total_amount,
-                        "amount_paid": balance_by_id[p.id]["historical_amount_paid"],
-                        "new_payments": balance_by_id[p.id]["new_supplier_payments"],
-                        "balance_amount": balance_by_id[p.id]["balance"],
-                        "status": (
-                            "Paid" if balance_by_id[p.id]["balance"] == 0
-                            else "Partially Paid" if (
-                                balance_by_id[p.id]["historical_amount_paid"]
-                                + balance_by_id[p.id]["new_supplier_payments"]
-                            ) > 0 else "Unpaid"
-                        ),
-                    }
-                    for p in (row["purchase"] for row in self.financial_summary["purchase_balances"])
-                ]
-                self.supplier_payment_data = [
-                    (
-                        payment,
-                        get_supplier_payment_summary(
-                            db, payment, actor_context=actor_context
-                        ),
+            if actor_has_permission(actor, "purchases.view", db_session=db):
+                try:
+                    self.supplier_purchases = list_supplier_purchase_history(
+                        db, self.supplier_id, actor_context=actor,
                     )
+                    self.can_view_purchases = True
+                except AuthorizationError:
+                    pass
+
+            if actor_has_permission(actor, "supplier_payments.view", db_session=db):
+                try:
+                    summary = get_supplier_financial_summary(db, self.supplier_id, actor_context=actor)
+                    payments = []
                     for payment in list_supplier_payments(
-                        db, actor_context=actor_context,
-                        supplier_id=self.supplier_id, status="ALL"
-                    )
-                ]
-                self.supplier_statement_data = get_supplier_statement(
-                    db, self.supplier_id, actor_context=actor_context
-                )
-            else:
-                self.supplier_data = None
-                self.supplier_purchases = []
-                self.supplier_payment_data = []
-                self.supplier_statement_data = []
-                self.financial_summary = {}
+                        db, actor_context=actor, supplier_id=self.supplier_id, status="ALL",
+                    ):
+                        totals = get_supplier_payment_summary(db, payment, actor_context=actor)
+                        payments.append((
+                            payment.payment_code, payment.payment_date,
+                            format_currency(payment.amount_paid),
+                            format_currency(totals["allocated_amount"]),
+                            format_currency(totals["unallocated_amount"]),
+                            payment.payment_method, payment.status,
+                        ))
+                    statement = get_supplier_statement(db, self.supplier_id, actor_context=actor)
+                except AuthorizationError:
+                    return
+                balances = {row["purchase"].id: row for row in summary.pop("purchase_balances")}
+                self.financial_summary = summary
+                self.supplier_payment_data = payments
+                self.supplier_statement_data = statement
+                self.total_outstanding_balance = summary["total_outstanding_payables"]
+                self.can_view_payments = True
+                for purchase in self.supplier_purchases:
+                    balance = balances.get(purchase["id"])
+                    if balance is not None:
+                        shown_balance = balance["balance"]
+                        paid = balance["historical_amount_paid"] + balance["new_supplier_payments"]
+                        purchase.update(
+                            amount_paid=balance["historical_amount_paid"],
+                            new_payments=balance["new_supplier_payments"],
+                            balance_amount=shown_balance,
+                            status="Paid" if not shown_balance else "Partially Paid" if paid else "Unpaid",
+                        )
 
     def _init_ui(self):
         root_layout = QVBoxLayout(self)
@@ -309,7 +301,7 @@ class SupplierDetailDialog(QDialog):
         h_box.addWidget(info_box)
 
         # Actual table structure for purchases
-        self.tbl_purchases = QTableWidget(0, 8)
+        self.tbl_purchases = DataGrid(0, 8)
         self.tbl_purchases.setHorizontalHeaderLabels([
             "Purchase ID", "Date", "Appliance Summary", "Total (₹)",
             "Historical paid (₹)", "New payments (₹)", "Outstanding (₹)", "Status",
@@ -338,40 +330,22 @@ class SupplierDetailDialog(QDialog):
         self.lbl_supplier_financial_summary = QLabel()
         self.lbl_supplier_financial_summary.setWordWrap(True)
         payment_layout.addWidget(self.lbl_supplier_financial_summary)
-        payment_table = QTableWidget(len(self.supplier_payment_data), 7)
-        payment_table.setHorizontalHeaderLabels([
+        self.payment_table = DataGrid(0, 7)
+        self.payment_table.setHorizontalHeaderLabels([
             "Payment ID", "Date", "Amount", "Allocated", "Advance", "Method", "Status",
         ])
-        payment_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        for row, (payment, summary) in enumerate(self.supplier_payment_data):
-            cells = (
-                payment.payment_code, payment.payment_date,
-                format_currency(payment.amount_paid),
-                format_currency(summary["allocated_amount"]),
-                format_currency(summary["unallocated_amount"]),
-                payment.payment_method, payment.status,
-            )
-            for col, value in enumerate(cells):
-                payment_table.setItem(row, col, QTableWidgetItem(str(value)))
-        payment_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        payment_layout.addWidget(payment_table)
+        self.payment_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.payment_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        payment_layout.addWidget(self.payment_table)
         payment_layout.addWidget(QLabel("Supplier statement"))
-        statement_table = QTableWidget(len(self.supplier_statement_data), 6)
-        statement_table.setHorizontalHeaderLabels([
+        self.statement_table = DataGrid(0, 6)
+        self.statement_table.setHorizontalHeaderLabels([
             "Date", "Reference", "Description", "Debit", "Credit", "Status",
         ])
-        statement_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        for row, values in enumerate(self.supplier_statement_data):
-            cells = (
-                values["date"] or "—", values["reference"], values["description"],
-                format_currency(values["debit"]), format_currency(values["credit"]),
-                values["status"],
-            )
-            for col, value in enumerate(cells):
-                statement_table.setItem(row, col, QTableWidgetItem(str(value)))
-        statement_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        payment_layout.addWidget(statement_table)
-        self.tabs.addTab(tab_payments, "Payments & Statement")
+        self.statement_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.statement_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        payment_layout.addWidget(self.statement_table)
+        self.tabs.addTab(tab_payments, "Payments && Statement")
 
         root_layout.addWidget(self.tabs)
 
@@ -393,20 +367,40 @@ class SupplierDetailDialog(QDialog):
         self.btn_close.setObjectName("secondaryButton")
         self.btn_close.clicked.connect(self.accept)
 
+        refresh = QPushButton("Refresh")
+        refresh.clicked.connect(self._refresh_supplier)
         f_layout.addWidget(self.btn_toggle_active)
         f_layout.addStretch()
+        f_layout.addWidget(refresh)
         f_layout.addWidget(self.btn_edit)
         f_layout.addWidget(self.btn_close)
         root_layout.addWidget(footer)
 
+    def _refresh_supplier(self):
+        self._load_supplier()
+        self._populate_data()
+
     def _populate_data(self):
+        self.btn_edit.setEnabled(self.can_manage_supplier)
+        self.btn_toggle_active.setEnabled(self.can_manage_supplier)
+        self.tabs.setTabEnabled(0, self.supplier_data is not None)
+        self.tabs.setTabEnabled(1, self.can_view_purchases)
+        self.tabs.setTabEnabled(2, self.can_view_payments)
+        for table in (self.tbl_purchases, self.payment_table, self.statement_table):
+            table.setRowCount(0)
+        self.lbl_supplier_financial_summary.clear()
         if not self.supplier_data:
-            message = self.access_error or "Supplier record was not found."
-            self.lbl_supplier_financial_summary.setText(
-                f"Supplier and payment data unavailable: {message}"
-            )
-            self.btn_edit.setEnabled(False)
-            self.btn_toggle_active.setEnabled(False)
+            self.setWindowTitle("Supplier Profile")
+            self.lbl_name.setText(self.access_error or "Supplier record was not found.")
+            for label in (
+                self.lbl_code_badge, self.lbl_status_badge, self.lbl_reg_date,
+                self.lbl_opening_bal, self.lbl_outstanding_bal,
+                self.val_contact, self.val_gstin, self.val_phone, self.val_alt_phone,
+                self.val_email, self.val_address, self.val_city, self.val_state, self.val_pin,
+                self.val_updated, self.val_remarks,
+            ):
+                label.clear()
+            self.lbl_purchase_notice.clear()
             return
 
         data = self.supplier_data
@@ -440,16 +434,34 @@ class SupplierDetailDialog(QDialog):
 
         op_bal = data["opening_balance"] or 0.0
         self.lbl_opening_bal.setText(format_currency(op_bal))
-        self.lbl_outstanding_bal.setText(format_currency(self.total_outstanding_balance))
-        self.lbl_supplier_financial_summary.setText(
-            f"Original opening payable: {format_currency(self.financial_summary['original_opening_payable'])}  |  "
-            f"Remaining opening payable: {format_currency(self.financial_summary['remaining_opening_payable'])}  |  "
-            f"Purchase payables: {format_currency(self.financial_summary['purchase_payables'])}  |  "
-            f"Historical purchase payments: {format_currency(self.financial_summary['historical_purchase_payments'])}  |  "
-            f"New posted supplier payments: {format_currency(self.financial_summary['new_supplier_payments'])}  |  "
-            f"Unallocated advances: {format_currency(self.financial_summary['unallocated_advances'])}  |  "
-            f"Outstanding payables: {format_currency(self.financial_summary['total_outstanding_payables'])}"
+        self.lbl_outstanding_bal.setText(
+            format_currency(self.total_outstanding_balance) if self.can_view_payments else "Unavailable"
         )
+        if self.can_view_payments:
+            fields = (
+                ("Original opening payable", "original_opening_payable"),
+                ("Remaining opening payable", "remaining_opening_payable"),
+                ("Purchase payables", "purchase_payables"),
+                ("Historical purchase payments", "historical_purchase_payments"),
+                ("New posted supplier payments", "new_supplier_payments"),
+                ("Unallocated advances", "unallocated_advances"),
+                ("Outstanding payables", "total_outstanding_payables"),
+            )
+            self.lbl_supplier_financial_summary.setText("  |  ".join(
+                f"{label}: {format_currency(self.financial_summary[key])}" for label, key in fields
+            ))
+        self.payment_table.setRowCount(len(self.supplier_payment_data))
+        for row, values in enumerate(self.supplier_payment_data):
+            for col, value in enumerate(values):
+                self.payment_table.setItem(row, col, QTableWidgetItem(str(value)))
+        self.statement_table.setRowCount(len(self.supplier_statement_data))
+        for row, entry in enumerate(self.supplier_statement_data):
+            values = (
+                entry["date"] or "—", entry["reference"], entry["description"],
+                format_currency(entry["debit"]), format_currency(entry["credit"]), entry["status"],
+            )
+            for col, value in enumerate(values):
+                self.statement_table.setItem(row, col, QTableWidgetItem(str(value)))
 
         self.val_contact.setText(data["contact_person"] or "—")
         self.val_gstin.setText(data["gstin"] or "—")
@@ -498,7 +510,7 @@ class SupplierDetailDialog(QDialog):
                 (5, p["new_payments"]),
                 (6, p["balance_amount"]),
             ):
-                amount_item = QTableWidgetItem(format_currency(value))
+                amount_item = QTableWidgetItem(format_currency(value) if value is not None else "—")
                 amount_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.tbl_purchases.setItem(r, col, amount_item)
 
@@ -511,73 +523,66 @@ class SupplierDetailDialog(QDialog):
         item = self.tbl_purchases.item(row, 0)
         if item:
             pid = item.data(Qt.UserRole)
+            actor = current_actor_context()
+            with get_db() as db:
+                allowed = (
+                    actor_has_permission(actor, "suppliers.view", db_session=db)
+                    and actor_has_permission(actor, "purchases.view", db_session=db)
+                )
+            if not allowed:
+                self._refresh_supplier()
+                QMessageBox.warning(self, "Permission denied", "Supplier and purchase view permissions are required.")
+                return
             from ui.purchase_detail_dialog import PurchaseDetailDialog
             dialog = PurchaseDetailDialog(self, purchase_id=pid)
             dialog.exec()
 
 
     def _toggle_active_status(self):
-        if not self.supplier_data:
+        actor = current_actor_context()
+        try:
+            with get_db() as db:
+                require_permission(actor, "suppliers.manage", db_session=db)
+                supplier = get_supplier_by_id(db, self.supplier_id, actor_context=actor)
+            if supplier is None:
+                self._refresh_supplier()
+                return
+            action = "deactivate" if supplier.is_active else "reactivate"
+            if QMessageBox.question(
+                self, "Confirm Supplier Status", f"Do you want to {action} {supplier.business_name}?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
+            with get_db() as db:
+                require_permission(actor, "suppliers.view", db_session=db)
+                (deactivate_supplier if supplier.is_active else reactivate_supplier)(
+                    db, self.supplier_id, actor_context=actor,
+                )
+        except AuthorizationError as exc:
+            self._refresh_supplier()
+            QMessageBox.warning(self, "Permission denied", str(exc))
             return
-
-        is_active = self.supplier_data["is_active"]
-        name = self.supplier_data["business_name"]
-        code = self.supplier_data["supplier_code"]
-
-        if is_active:
-            confirm = QMessageBox.question(
-                self,
-                "Confirm Deactivation",
-                f"Are you sure you want to deactivate supplier:\n\n{name} ({code})?\n\n"
-                "Inactive suppliers will be preserved in historical records but hidden from active procurement workflows.",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No
-            )
-            if confirm == QMessageBox.Yes:
-                with get_db() as db:
-                    deactivate_supplier(
-                        db,
-                        self.supplier_id,
-                        actor_context=current_actor_context(),
-                    )
-                self.supplier_modified.emit(self.supplier_id)
-                self._load_supplier()
-                self._populate_data()
-        else:
-            confirm = QMessageBox.question(
-                self,
-                "Confirm Reactivation",
-                f"Do you want to reactivate supplier:\n\n{name} ({code})?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.Yes
-            )
-            if confirm == QMessageBox.Yes:
-                with get_db() as db:
-                    reactivate_supplier(db, self.supplier_id, actor_context=current_actor_context())
-                self.supplier_modified.emit(self.supplier_id)
-                self._load_supplier()
-                self._populate_data()
+        self.supplier_modified.emit(self.supplier_id)
+        self._refresh_supplier()
 
     def _edit_supplier(self):
         from ui.supplier_form_dialog import SupplierFormDialog
+
+        actor = current_actor_context()
         try:
             with get_db() as db:
-                s = get_supplier_by_id(
-                    db, self.supplier_id, actor_context=current_actor_context()
-                )
-                if not s:
-                    return
-                dialog = SupplierFormDialog(self, supplier=s)
-                dialog.supplier_saved.connect(self._on_saved_after_edit)
-                dialog.exec()
-        except AuthorizationError:
-            QMessageBox.warning(
-                self,
-                "Authentication Required",
-                "Sign in with supplier-view permission to edit this supplier.",
-            )
+                require_permission(actor, "suppliers.manage", db_session=db)
+                supplier = get_supplier_by_id(db, self.supplier_id, actor_context=actor)
+            if supplier is None:
+                self._refresh_supplier()
+                return
+            dialog = SupplierFormDialog(self, supplier=supplier)
+            dialog.supplier_saved.connect(self._on_saved_after_edit)
+            dialog.exec()
+        except AuthorizationError as exc:
+            self._refresh_supplier()
+            QMessageBox.warning(self, "Permission denied", str(exc))
 
     def _on_saved_after_edit(self, sup_id: int):
         self.supplier_modified.emit(sup_id)
-        self._load_supplier()
-        self._populate_data()
+        self._refresh_supplier()

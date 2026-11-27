@@ -286,6 +286,7 @@ def test_denied_read_apis_audit_and_query_no_protected_business_data(
         "select" in statement and any(table in statement for table in protected_tables)
         for statement in statements
     )
+    session.commit()
     assert session.query(UserAuditEvent).filter_by(
         action="authorization_denied"
     ).count() == len(outputs)
@@ -397,6 +398,7 @@ def test_revoked_dismantling_view_permission_is_denied_and_audited(
 
     with pytest.raises(AuthorizationError):
         list_dismantling_entries(session, actor_context=actor)
+    session.commit()
     assert session.query(UserAuditEvent).filter_by(
         action="authorization_denied"
     ).count() == 1

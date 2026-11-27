@@ -161,6 +161,7 @@ def test_write_permission_boundaries_reject_inventory_operator_before_business_r
     )
     assert session.get(DismantlingEntry, ctx["entry"].id).status == "Draft"
     assert session.scalar(select(StockMovement.id)) is None
+    session.commit()
     assert session.query(UserAuditEvent).filter_by(
         user_id=actor.user_id, action="authorization_denied", module="Security"
     ).count() == len(calls)
@@ -192,6 +193,7 @@ def test_approval_requires_inventory_adjust_even_for_dismantling_approver(
 
     assert session.get(DismantlingEntry, ctx["entry"].id).status == "Draft"
     assert session.scalar(select(StockMovement.id)) is None
+    session.commit()
     assert session.query(UserAuditEvent).filter_by(
         user_id=actor.user_id, action="authorization_denied"
     ).count() == 1

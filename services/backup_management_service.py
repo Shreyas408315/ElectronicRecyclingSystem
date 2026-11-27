@@ -1,13 +1,14 @@
 import hashlib
 import os
-import shutil
 import sqlite3
 import tempfile
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from database.connection import ROOT, create_verified_sqlite_backup
+import database.connection as database_connection
+from database.connection import create_verified_sqlite_backup
+from database.models import ApplicationSetting
 from services.security_service import ActorContext, require_permission
 from sqlalchemy.orm import Session
 
@@ -36,14 +37,9 @@ def _checksum(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _remove_sqlite_sidecars(database_path: Path) -> None:
-    for suffix in ("-wal", "-shm", "-journal"):
-        Path(f"{database_path}{suffix}").unlink(missing_ok=True)
-
-
 def _schema_compatibility(path: Path) -> tuple[bool, str]:
     try:
-        connection = sqlite3.connect(path)
+        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
         try:
             integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
             if integrity != "ok":
@@ -108,6 +104,43 @@ def _release_authorization_transaction(session: Session) -> None:
     session.rollback()
 
 
+def _active_database(session: Session, requested_path=None, requested_engine=None) -> Path:
+    active_engine = database_connection.engine
+    active_path = database_connection.DB_PATH.resolve()
+    for engine in (active_engine, session.get_bind()):
+        if (
+            engine.dialect.name != "sqlite"
+            or engine.url.database in (None, "", ":memory:")
+            or Path(engine.url.database).resolve() != active_path
+        ):
+            raise BackupValidationError("The authorized session must use the configured active database.")
+    if requested_engine is not None and requested_engine is not active_engine:
+        raise BackupValidationError("Restore must use the configured active database engine.")
+    if requested_path is not None and requested_path.resolve() != active_path:
+        raise BackupValidationError("The target must be the configured active database.")
+    return active_path
+
+
+def _approved_directory(session: Session, requested_directory=None) -> Path:
+    setting = session.get(ApplicationSetting, "backup_directory")
+    configured = setting.value if setting is not None else None
+    directory = (
+        Path(configured).expanduser()
+        if configured
+        else database_connection.ROOT / "reports" / "backups"
+    ).resolve()
+    if requested_directory is not None and requested_directory.resolve() != directory:
+        raise BackupValidationError("Use the configured backup directory.")
+    return directory
+
+
+def _approved_backup_path(path: Path, directory: Path, active_path: Path) -> Path:
+    resolved = path.resolve()
+    if resolved.parent != directory or resolved.suffix.lower() != ".db" or resolved == active_path:
+        raise BackupValidationError("Use a backup file inside the configured backup directory.")
+    return resolved
+
+
 def create_backup(
     session: Session,
     database_path: Path,
@@ -117,9 +150,9 @@ def create_backup(
     backup_type: str = "Manual",
 ) -> dict[str, object]:
     require_permission(actor_context, "backups.create", db_session=session)
+    database_path = _active_database(session, database_path)
+    directory = _approved_directory(session, backup_directory)
     _release_authorization_transaction(session)
-    database_path = database_path.resolve()
-    directory = (backup_directory or ROOT / "reports" / "backups").resolve()
     if not database_path.is_file():
         raise BackupValidationError("The active database file does not exist.")
     backup = create_verified_sqlite_backup(database_path, directory)
@@ -142,11 +175,10 @@ def create_backup(
 
 
 def _verify_backup(path: Path) -> dict[str, object]:
-    path = path.resolve()
     if not path.is_file():
         raise BackupValidationError("Backup file does not exist.")
     compatible, details = _schema_compatibility(path)
-    with closing(sqlite3.connect(path)) as connection:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
         foreign_key_violations = connection.execute("PRAGMA foreign_key_check").fetchall()
     if foreign_key_violations:
         details += f" Foreign-key violations: {len(foreign_key_violations)}."
@@ -166,6 +198,8 @@ def verify_backup(
     session: Session, path: Path, *, actor_context: ActorContext
 ) -> dict[str, object]:
     require_permission(actor_context, "backups.view", db_session=session)
+    active_path = _active_database(session)
+    path = _approved_backup_path(path, _approved_directory(session), active_path)
     _release_authorization_transaction(session)
     return _verify_backup(path)
 
@@ -174,23 +208,21 @@ def list_backups(
     session: Session, backup_directory: Path, *, actor_context: ActorContext
 ) -> list[dict[str, object]]:
     require_permission(actor_context, "backups.view", db_session=session)
+    active_path = _active_database(session)
+    backup_directory = _approved_directory(session, backup_directory)
     _release_authorization_transaction(session)
     if not backup_directory.exists():
         return []
-    backup_directory = backup_directory.resolve()
     records: list[dict[str, object]] = []
-    for path in sorted(backup_directory.glob("*.db"), key=lambda item: item.stat().st_mtime, reverse=True):
-        if path.resolve().parent != backup_directory or not path.is_file():
-            records.append({
-                "path": str(path),
-                "filename": path.name,
-                "size": path.stat().st_size if path.exists() else 0,
-                "sha256": "",
-                "integrity": "failed",
-                "schema_compatible": False,
-                "details": "Backup path is not a regular file contained in the configured backup directory.",
-            })
+    approved_files = []
+    for path in backup_directory.glob("*.db"):
+        try:
+            approved_path = _approved_backup_path(path, backup_directory, active_path)
+            if approved_path.is_file():
+                approved_files.append((approved_path.stat().st_mtime, approved_path))
+        except (OSError, BackupValidationError):
             continue
+    for _, path in sorted(set(approved_files), reverse=True):
         try:
             records.append(_verify_backup(path))
         except (OSError, BackupValidationError) as exc:
@@ -217,18 +249,13 @@ def restore_backup(
     backup_directory: Path | None = None,
 ) -> dict[str, object]:
     require_permission(actor_context, "backups.restore", db_session=session)
-    _release_authorization_transaction(session)
     if not confirmed:
         raise BackupValidationError("Restore requires explicit confirmation.")
-    database_path = database_path.resolve()
-    backup_path = backup_path.resolve()
-    if database_path == backup_path:
-        raise BackupValidationError("The active database cannot be used as its own restore source.")
-    allowed_backup_directory = (
-        backup_directory or ROOT / "reports" / "backups"
-    ).resolve()
-    if backup_path.parent != allowed_backup_directory:
-        raise BackupValidationError("Restore source must be inside the configured backup directory.")
+    database_path = _active_database(session, database_path, engine)
+    allowed_backup_directory = _approved_directory(session, backup_directory)
+    backup_path = _approved_backup_path(backup_path, allowed_backup_directory, database_path)
+    session_engine = session.get_bind()
+    _release_authorization_transaction(session)
     verification = _verify_backup(backup_path)
     if not verification["schema_compatible"]:
         raise BackupValidationError(f"Restore source failed compatibility checks: {verification['details']}")
@@ -240,9 +267,8 @@ def restore_backup(
     )
     os.close(stage_fd)
     stage_path = Path(stage_name)
-    replaced_database = False
     try:
-        with closing(sqlite3.connect(backup_path)) as source, closing(
+        with closing(sqlite3.connect(backup_path.as_uri() + "?mode=ro", uri=True)) as source, closing(
             sqlite3.connect(stage_path)
         ) as destination:
             source.backup(destination)
@@ -250,17 +276,10 @@ def restore_backup(
         staged = _verify_backup(stage_path)
         if not staged["schema_compatible"]:
             raise BackupValidationError(f"Staged restore failed verification: {staged['details']}")
-
-        if engine is not None:
-            engine.dispose()
-        with closing(sqlite3.connect(database_path)) as current:
-            checkpoint = current.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            if checkpoint and checkpoint[0] != 0:
-                raise BackupValidationError("The active database could not be safely checkpointed for replacement.")
-        os.replace(stage_path, database_path)
-        replaced_database = True
-
-        with closing(sqlite3.connect(database_path)) as restored:
+        if _checksum(backup_path) != verification["sha256"]:
+            raise BackupValidationError("The backup changed while the restore was being staged.")
+        # Finish all validation and history recording before replacing the live file.
+        with closing(sqlite3.connect(stage_path)) as restored:
             restored.execute("PRAGMA journal_mode=DELETE")
             restored.execute("PRAGMA foreign_keys=ON")
             violations = restored.execute("PRAGMA foreign_key_check").fetchall()
@@ -283,24 +302,25 @@ def restore_backup(
                         backup_path.name,
                         str(backup_path),
                         backup_path.stat().st_size,
-                        _checksum(backup_path),
+                        verification["sha256"],
                         f"Restored after verified safety copy: {safety_copy.name}",
                         datetime.now().isoformat(timespec="seconds"),
                     ),
                 )
             restored.commit()
+        database_connection.engine.dispose()
+        if session_engine is not database_connection.engine:
+            session_engine.dispose()
+        with closing(sqlite3.connect(database_path.as_uri() + "?mode=rw", uri=True)) as current:
+            checkpoint = current.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if checkpoint and checkpoint[0] != 0:
+                raise BackupValidationError("The active database could not be safely checkpointed for replacement.")
+        os.replace(stage_path, database_path)
         return {
             "restored_from": str(backup_path),
             "safety_backup": str(safety_copy),
             "integrity": "ok",
             "foreign_key_violations": 0,
         }
-    except Exception:
-        if replaced_database and safety_copy.exists():
-            if engine is not None:
-                engine.dispose()
-            _remove_sqlite_sidecars(database_path)
-            shutil.copy2(safety_copy, database_path)
-        raise
     finally:
         stage_path.unlink(missing_ok=True)

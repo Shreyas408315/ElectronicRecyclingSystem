@@ -231,6 +231,7 @@ def test_denied_actors_are_rejected_before_purchase_queries_and_audited(
             event.remove(session.get_bind(), "before_cursor_execute", record_purchase_query)
 
         assert purchase_queries == []
+        session.commit()
         assert session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == clerk.id,

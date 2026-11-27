@@ -2,8 +2,9 @@ from PySide6.QtCore import Qt, QPoint
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QTableWidget, QTableWidgetItem,
-    QHeaderView, QFrame, QMessageBox, QMenu
+    QFrame, QMessageBox, QMenu
 )
+from ui.widgets import DataGrid
 from database.connection import get_db
 from services.supplier_service import (
     list_suppliers,
@@ -15,7 +16,9 @@ from services.supplier_service import (
 from ui.supplier_form_dialog import SupplierFormDialog
 from ui.supplier_detail_dialog import SupplierDetailDialog
 from utils.validators import format_currency
-from services.security_service import AuthorizationError, current_actor_context
+from services.security_service import (
+    AuthorizationError, actor_has_permission, current_actor_context, require_permission,
+)
 
 
 class SupplierPage(QWidget):
@@ -144,7 +147,7 @@ class SupplierPage(QWidget):
         main_layout.addLayout(toolbar)
 
         # 5. Suppliers Data Table
-        self.table = QTableWidget()
+        self.table = DataGrid()
         self.table.setColumnCount(9)
         self.table.setHorizontalHeaderLabels([
             "Supplier ID",
@@ -158,16 +161,11 @@ class SupplierPage(QWidget):
             "Status",
         ])
 
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(6, QHeaderView.Stretch)
-        header.setSectionResizeMode(7, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(8, QHeaderView.ResizeToContents)
+        self.table.set_column_layout(
+            minimums={0: 100, 1: 145, 2: 170, 3: 88, 4: 86, 5: 96, 6: 88, 7: 113, 8: 84},
+            compact=(0, 7, 8),
+            stretch=(1, 2, 6),
+        )
 
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
@@ -214,23 +212,19 @@ class SupplierPage(QWidget):
         status_filter = self.combo_status.currentData() or "ALL"
         sort_by = self.combo_sort.currentData() or "name_asc"
 
+        actor = current_actor_context()
         with get_db() as db:
             try:
-                metrics = get_supplier_metrics(db, actor_context=current_actor_context())
+                metrics = get_supplier_metrics(db, actor_context=actor)
+                suppliers = list_suppliers(
+                    db, search=search_query, status_filter=status_filter,
+                    sort_by=sort_by, actor_context=actor,
+                )
             except AuthorizationError:
-                # Service authorization remains the boundary.  A locked or
-                # expired session must not populate even aggregate supplier data.
-                self.table.setRowCount(0)
-                for card in (self.card_total, self.card_active, self.card_inactive, self.card_balance):
-                    card["val_label"].setText("—")
+                self._clear_supplier_view()
                 return
-            suppliers = list_suppliers(
-                db,
-                search=search_query,
-                status_filter=status_filter,
-                sort_by=sort_by,
-                actor_context=current_actor_context(),
-            )
+            can_manage = actor_has_permission(actor, "suppliers.manage", db_session=db)
+            self.btn_add_supplier.setEnabled(can_manage)
 
             # Update metrics cards
             self.card_total["val_label"].setText(str(metrics["total"]))
@@ -244,6 +238,7 @@ class SupplierPage(QWidget):
                 # 0: Supplier ID
                 id_item = QTableWidgetItem(s.supplier_code)
                 id_item.setData(Qt.UserRole, s.id)
+                id_item.setData(Qt.UserRole + 1, s.is_active)
                 id_item.setTextAlignment(Qt.AlignCenter)
                 self.table.setItem(row_idx, 0, id_item)
 
@@ -308,33 +303,48 @@ class SupplierPage(QWidget):
         # Reset selection state
         self._on_selection_changed()
 
-    def _on_selection_changed(self):
-        selected_rows = self.table.selectionModel().selectedRows()
-        if selected_rows:
-            row = selected_rows[0].row()
-            item = self.table.item(row, 0)
-            if item:
-                self.current_selected_supplier_id = item.data(Qt.UserRole)
-                self.btn_view_details.setEnabled(True)
-                self.btn_edit_selected.setEnabled(True)
-                self.btn_toggle_selected.setEnabled(True)
-
-                # Update toggle button text based on status
-                with get_db() as db:
-                    s = get_supplier_by_id(db, self.current_selected_supplier_id, actor_context=current_actor_context())
-                    if s and not s.is_active:
-                        self.btn_toggle_selected.setText("Reactivate Supplier")
-                    else:
-                        self.btn_toggle_selected.setText("Deactivate Supplier")
-                return
-
+    def _clear_supplier_view(self):
+        self.table.clearSelection()
+        self.table.setRowCount(0)
         self.current_selected_supplier_id = None
+        for button in (self.btn_add_supplier, self.btn_view_details, self.btn_edit_selected, self.btn_toggle_selected):
+            button.setEnabled(False)
+        for card in (self.card_total, self.card_active, self.card_inactive, self.card_balance):
+            card["val_label"].setText("—")
+        self.lbl_table_count.setText("Supplier data unavailable.")
+
+    def _on_selection_changed(self):
+        rows = self.table.selectionModel().selectedRows()
+        item = self.table.item(rows[0].row(), 0) if rows else None
+        self.current_selected_supplier_id = item.data(Qt.UserRole) if item else None
         self.btn_view_details.setEnabled(False)
         self.btn_edit_selected.setEnabled(False)
         self.btn_toggle_selected.setEnabled(False)
         self.btn_toggle_selected.setText("Deactivate / Reactivate")
+        if item is None:
+            return
+        actor = current_actor_context()
+        with get_db() as db:
+            if not actor_has_permission(actor, "suppliers.view", db_session=db):
+                self._clear_supplier_view()
+                return
+            can_manage = actor_has_permission(actor, "suppliers.manage", db_session=db)
+        self.btn_view_details.setEnabled(True)
+        self.btn_edit_selected.setEnabled(can_manage)
+        self.btn_toggle_selected.setEnabled(can_manage)
+        self.btn_toggle_selected.setText(
+            "Deactivate Supplier" if item.data(Qt.UserRole + 1) else "Reactivate Supplier"
+        )
 
     def _open_add_supplier_dialog(self):
+        actor = current_actor_context()
+        try:
+            with get_db() as db:
+                require_permission(actor, "suppliers.view", db_session=db)
+                require_permission(actor, "suppliers.manage", db_session=db)
+        except AuthorizationError as exc:
+            self._show_manage_denial(exc)
+            return
         dialog = SupplierFormDialog(self)
         dialog.supplier_saved.connect(self._on_supplier_saved)
         dialog.exec()
@@ -361,87 +371,79 @@ class SupplierPage(QWidget):
     def _on_supplier_modified(self, supplier_id: int):
         self.load_suppliers()
 
+    def _show_manage_denial(self, error):
+        self.load_suppliers()
+        QMessageBox.warning(self, "Permission denied", str(error))
+
     def _edit_selected_supplier(self):
-        if not self.current_selected_supplier_id:
+        supplier_id = self.current_selected_supplier_id
+        if not supplier_id:
             return
-        with get_db() as db:
-            s = get_supplier_by_id(db, self.current_selected_supplier_id, actor_context=current_actor_context())
-            if not s:
+        actor = current_actor_context()
+        try:
+            with get_db() as db:
+                require_permission(actor, "suppliers.manage", db_session=db)
+                supplier = get_supplier_by_id(db, supplier_id, actor_context=actor)
+            if supplier is None:
                 QMessageBox.warning(self, "Not Found", "Selected supplier could not be found.")
                 return
-            dialog = SupplierFormDialog(self, supplier=s)
+            dialog = SupplierFormDialog(self, supplier=supplier)
             dialog.supplier_saved.connect(self._on_supplier_saved)
             dialog.exec()
+        except AuthorizationError as exc:
+            self._show_manage_denial(exc)
 
     def _toggle_selected_status(self):
-        if not self.current_selected_supplier_id:
+        supplier_id = self.current_selected_supplier_id
+        if not supplier_id:
             return
-        with get_db() as db:
-            s = get_supplier_by_id(db, self.current_selected_supplier_id, actor_context=current_actor_context())
-            if not s:
+        actor = current_actor_context()
+        try:
+            with get_db() as db:
+                require_permission(actor, "suppliers.manage", db_session=db)
+                supplier = get_supplier_by_id(db, supplier_id, actor_context=actor)
+            if supplier is None:
                 return
-            name = s.business_name
-            code = s.supplier_code
-            is_active = s.is_active
-
-        if is_active:
-            confirm = QMessageBox.question(
-                self,
-                "Confirm Deactivation",
-                f"Are you sure you want to deactivate supplier:\n\n{name} ({code})?\n\n"
-                "The supplier will be preserved in historical records but marked inactive.",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No
-            )
-            if confirm == QMessageBox.Yes:
-                with get_db() as db:
-                    deactivate_supplier(
-                        db,
-                        self.current_selected_supplier_id,
-                        actor_context=current_actor_context(),
-                    )
-                self.load_suppliers()
-        else:
-            confirm = QMessageBox.question(
-                self,
-                "Confirm Reactivation",
-                f"Do you want to reactivate supplier:\n\n{name} ({code})?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.Yes
-            )
-            if confirm == QMessageBox.Yes:
-                with get_db() as db:
-                    reactivate_supplier(db, self.current_selected_supplier_id, actor_context=current_actor_context())
-                self.load_suppliers()
+            action = "deactivate" if supplier.is_active else "reactivate"
+            if QMessageBox.question(
+                self, "Confirm Supplier Status", f"Do you want to {action} {supplier.business_name}?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
+            with get_db() as db:
+                require_permission(actor, "suppliers.view", db_session=db)
+                (deactivate_supplier if supplier.is_active else reactivate_supplier)(
+                    db, supplier_id, actor_context=actor,
+                )
+            self.load_suppliers()
+        except AuthorizationError as exc:
+            self._show_manage_denial(exc)
 
     def _on_context_menu(self, pos: QPoint):
         item = self.table.itemAt(pos)
-        if not item:
+        id_item = self.table.item(item.row(), 0) if item else None
+        if id_item is None:
             return
-        row = item.row()
-        id_item = self.table.item(row, 0)
-        if not id_item:
-            return
-        sup_id = id_item.data(Qt.UserRole)
-        self.current_selected_supplier_id = sup_id
-
-        menu = QMenu(self)
-        action_view = menu.addAction("👁 View Full Profile")
-        action_edit = menu.addAction("✎ Edit Details")
-        menu.addSeparator()
-
+        actor = current_actor_context()
         with get_db() as db:
-            s = get_supplier_by_id(db, sup_id, actor_context=current_actor_context())
-            is_act = s.is_active if s else True
-
-        if is_act:
-            action_toggle = menu.addAction("⛔ Deactivate Supplier")
-        else:
-            action_toggle = menu.addAction("✔ Reactivate Supplier")
-
+            if not actor_has_permission(actor, "suppliers.view", db_session=db):
+                self._clear_supplier_view()
+                return
+            can_manage = actor_has_permission(actor, "suppliers.manage", db_session=db)
+        supplier_id = id_item.data(Qt.UserRole)
+        self.current_selected_supplier_id = supplier_id
+        menu = QMenu(self)
+        action_view = menu.addAction("View Full Profile")
+        action_edit = action_toggle = None
+        if can_manage:
+            action_edit = menu.addAction("Edit Details")
+            label = "Deactivate Supplier" if id_item.data(Qt.UserRole + 1) else "Reactivate Supplier"
+            action_toggle = menu.addAction(label)
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
         if chosen == action_view:
-            self._show_details_dialog(sup_id)
+            self._show_details_dialog(supplier_id)
         elif chosen == action_edit:
             self._edit_selected_supplier()
         elif chosen == action_toggle:

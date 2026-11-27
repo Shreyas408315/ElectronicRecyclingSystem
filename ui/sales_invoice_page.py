@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
     QInputDialog,
 )
+from ui.widgets import BoundedDialog, DataGrid, scroll_form_body
 from services.customer_receipt_service import calculate_invoice_balance
 from services.inventory_service import get_inventory_movements
 from services.security_service import (
@@ -43,6 +44,7 @@ from services.sales_invoice_service import (
     get_invoice_factory_settings,
     get_sales_invoice_by_id,
     get_sales_invoice_metrics,
+    get_sales_invoice_register_metrics,
     get_uninvoiced_fulfilment_lines,
     issue_sales_invoice,
     list_invoiceable_sales_orders,
@@ -65,7 +67,7 @@ def _as_qdate(value: date | None) -> QDate:
     return QDate(value.year, value.month, value.day) if value else QDate.currentDate()
 
 
-class InvoiceFactorySettingsDialog(QDialog):
+class InvoiceFactorySettingsDialog(BoundedDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Invoice Factory & GST Settings")
@@ -115,7 +117,7 @@ class InvoiceFactorySettingsDialog(QDialog):
         self.accept()
 
 
-class SalesInvoiceForm(QDialog):
+class SalesInvoiceForm(BoundedDialog):
     def __init__(self, parent=None, invoice_id: int | None = None):
         super().__init__(parent)
         self.invoice_id = invoice_id
@@ -145,7 +147,7 @@ class SalesInvoiceForm(QDialog):
         form.addRow("Notes", self.notes)
         form.addRow("Terms and conditions", self.terms)
         layout.addLayout(form)
-        self.lines = QTableWidget(0, 8)
+        self.lines = DataGrid(0, 8)
         self.lines.setHorizontalHeaderLabels([
             "Fulfilment", "Dispatch date", "Part ID", "Product",
             "Dispatched", "Previously invoiced", "Available", "Invoice quantity",
@@ -163,6 +165,7 @@ class SalesInvoiceForm(QDialog):
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        scroll_form_body(layout)
         self.order.currentIndexChanged.connect(self._load_source_lines)
         self.source_lines: list[dict] = []
         if invoice_id:
@@ -322,13 +325,23 @@ class SalesInvoiceForm(QDialog):
                         terms_and_conditions=self.terms.text(),
                         actor_context=self.actor_context,
                     )
-        except (ValueError, TypeError, AuthorizationError) as exc:
+        except AuthorizationError as exc:
+            self.order.blockSignals(True)
+            self.order.clear()
+            self.order.blockSignals(False)
+            self.lines.setRowCount(0)
+            self.notes.clear()
+            self.terms.clear()
+            self.reject()
+            QMessageBox.warning(self.parentWidget(), "Permission denied", str(exc))
+            return
+        except (ValueError, TypeError) as exc:
             QMessageBox.warning(self, "Invoice not saved", str(exc))
             return
         self.accept()
 
 
-class SalesInvoiceDetailDialog(QDialog):
+class SalesInvoiceDetailDialog(BoundedDialog):
     def __init__(self, parent, invoice_id: int):
         super().__init__(parent)
         self.setWindowTitle("Sales Invoice Details")
@@ -351,18 +364,18 @@ class SalesInvoiceDetailDialog(QDialog):
                 movements = []
                 movement_access_error = None
                 try:
-                    for item_id in {
-                        line.inventory_item_id for line in invoice.items
-                    }:
-                        movements.extend(
-                            movement
-                            for movement in get_inventory_movements(
-                                db, item_id, actor_context=actor_context
+                    if actor_has_permission(actor_context, "inventory.view", db_session=db):
+                        for item_id in {line.inventory_item_id for line in invoice.items}:
+                            movements.extend(
+                                movement
+                                for movement in get_inventory_movements(db, item_id, actor_context=actor_context)
+                                if movement.reference_type == "SALES_FULFILLMENT"
+                                and movement.reference_id in fulfilment_ids
                             )
-                            if movement.reference_type == "SALES_FULFILLMENT"
-                            and movement.reference_id in fulfilment_ids
-                        )
+                    else:
+                        movement_access_error = "Inventory view permission is required."
                 except AuthorizationError as error:
+                    movements = []
                     movement_access_error = str(error)
                 movement_ids_by_fulfilment: dict[int, list[str]] = {}
                 for movement in movements:
@@ -383,7 +396,7 @@ class SalesInvoiceDetailDialog(QDialog):
             "Sales orders and invoices are billing/commitment records, not payment records. "
             "Paid amount and balance are unavailable until Payments is implemented."
         ))
-        items = QTableWidget(len(invoice.items), 9)
+        items = DataGrid(len(invoice.items), 9)
         items.setHorizontalHeaderLabels([
             "Part ID", "Product", "Fulfilment / date", "Stock movements",
             "Qty", "Unit", "Rate", "Tax", "Line total"
@@ -418,7 +431,7 @@ class SalesInvoiceDetailDialog(QDialog):
             grid.addWidget(QLabel(label), row, 0)
             grid.addWidget(QLabel(format_currency(amount)), row, 1)
         layout.addWidget(totals)
-        history = QTableWidget(len(invoice.history), 5)
+        history = DataGrid(len(invoice.history), 5)
         history.setHorizontalHeaderLabels(["Event", "From", "To", "Date", "Reason"])
         history.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
         for row, event in enumerate(invoice.history):
@@ -433,6 +446,7 @@ class SalesInvoiceDetailDialog(QDialog):
         close = QPushButton("Close")
         close.clicked.connect(self.accept)
         layout.addWidget(close)
+        scroll_form_body(layout)
 
 
 class SalesInvoicePage(QWidget):
@@ -543,7 +557,7 @@ class SalesInvoicePage(QWidget):
             actions.addWidget(button)
             self._action_buttons[label] = button
         layout.addLayout(actions)
-        self.table = QTableWidget(0, 7)
+        self.table = DataGrid(0, 7)
         self.table.setHorizontalHeaderLabels([
             "Invoice ID", "Customer", "Invoice Date", "Due Date",
             "Grand Total", "Status", "Payment status",
@@ -553,6 +567,7 @@ class SalesInvoicePage(QWidget):
         self.table.setSelectionMode(QTableWidget.SingleSelection)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.doubleClicked.connect(lambda *_: self._details())
+        self.table.itemSelectionChanged.connect(self._update_selected_actions)
         layout.addWidget(self.table, 1)
 
     def load_invoices(self, *args):
@@ -564,24 +579,27 @@ class SalesInvoicePage(QWidget):
             return
         try:
             with get_db() as db:
-                for label, permission in (
-                    ("Details", "invoices.view"),
-                    ("Edit Draft", "invoices.manage"),
-                    ("Issue", "invoices.issue"),
-                    ("Cancel Draft", "invoices.manage"),
-                    ("Void Issued", "invoices.void"),
-                    ("Invoice PDF", "invoices.view"),
-                ):
-                    self._action_buttons[label].setEnabled(
-                        actor_has_permission(
-                            actor_context, permission, db_session=db
-                        )
+                grants = {
+                    permission: actor_has_permission(actor_context, permission, db_session=db)
+                    for permission in (
+                        "invoices.view", "invoices.manage", "invoices.issue", "invoices.void",
+                        "sales.view", "customers.view", "receipts.view",
                     )
-                self.btn_create.setEnabled(
-                    actor_has_permission(
-                        actor_context, "invoices.manage", db_session=db
-                    )
-                )
+                }
+                can_edit = all(grants[p] for p in (
+                    "invoices.view", "invoices.manage", "sales.view", "customers.view",
+                ))
+                self._allowed_actions = {
+                    "Details": grants["invoices.view"],
+                    "Invoice PDF": grants["invoices.view"],
+                    "Edit Draft": can_edit,
+                    "Issue": all(grants[p] for p in ("invoices.view", "invoices.issue", "sales.view")),
+                    "Cancel Draft": grants["invoices.view"] and grants["invoices.manage"],
+                    "Void Issued": all(grants[p] for p in (
+                        "invoices.view", "invoices.void", "sales.view", "receipts.view",
+                    )),
+                }
+                self.btn_create.setEnabled(can_edit)
                 self.btn_export.setEnabled(
                     actor_has_permission(
                         actor_context, "invoices.view", db_session=db
@@ -610,19 +628,20 @@ class SalesInvoicePage(QWidget):
                     db, status="ALL", actor_context=actor_context
                 )
                 payment_access_error = None
-                try:
-                    metrics = get_sales_invoice_metrics(
-                        db, actor_context=actor_context
-                    )
-                    payment_statuses = [
-                        calculate_invoice_balance(
-                            db, invoice.id, actor_context=actor_context
-                        )["payment_status"]
-                        for invoice in invoices
-                    ]
-                except AuthorizationError as error:
-                    payment_access_error = str(error)
-                    metrics = self._invoice_metrics_without_receipts(all_invoices)
+                if grants["receipts.view"]:
+                    try:
+                        metrics = get_sales_invoice_metrics(db, actor_context=actor_context)
+                        payment_statuses = [
+                            calculate_invoice_balance(db, invoice.id, actor_context=actor_context)["payment_status"]
+                            for invoice in invoices
+                        ]
+                    except AuthorizationError as error:
+                        payment_access_error = str(error)
+                else:
+                    payment_access_error = "Receipt view permission is required."
+                if payment_access_error is not None:
+                    metrics = get_sales_invoice_register_metrics(db, actor_context=actor_context)
+                    metrics["outstanding_receivables"] = None
                     payment_statuses = ["Unavailable"] * len(invoices)
         except AuthorizationError as exc:
             self._clear_protected_data(str(exc))
@@ -674,6 +693,7 @@ class SalesInvoicePage(QWidget):
                 cell = QTableWidgetItem(str(value))
                 cell.setData(Qt.UserRole, invoice.id)
                 self.table.setItem(row, column, cell)
+        self._update_selected_actions()
         self.count_label.setText(f"Showing {len(invoices)} invoices")
         self.access_warning.clear()
         self.access_warning.setVisible(False)
@@ -684,30 +704,8 @@ class SalesInvoicePage(QWidget):
             )
             self.access_warning.setVisible(True)
 
-    @staticmethod
-    def _invoice_metrics_without_receipts(invoices):
-        counts = {
-            status: sum(invoice.status == status for invoice in invoices)
-            for status in INVOICE_STATUSES
-        }
-        return {
-            "total_invoices": len(invoices),
-            "draft_invoices": counts["Draft"],
-            "issued_invoices": counts["Issued"],
-            "cancelled_invoices": counts["Cancelled"],
-            "voided_invoices": counts["Void"],
-            "invoiced_total": sum(
-                (
-                    invoice.grand_total or 0
-                    for invoice in invoices
-                    if invoice.status in ("Issued", "Partially Paid", "Paid", "Overdue")
-                ),
-                0,
-            ),
-            "outstanding_receivables": None,
-        }
-
     def _clear_protected_data(self, message: str) -> None:
+        self._allowed_actions = {}
         self.table.setRowCount(0)
         self.customer.blockSignals(True)
         self.customer.clear()
@@ -725,10 +723,21 @@ class SalesInvoicePage(QWidget):
         self.access_warning.setVisible(True)
 
     def _selected_id(self) -> int | None:
-        row = self.table.currentRow()
-        if row < 0:
-            return None
-        return self.table.item(row, 0).data(Qt.UserRole)
+        selected = self.table.selectionModel().selectedRows()
+        item = self.table.item(selected[0].row(), 0) if selected else None
+        return item.data(Qt.UserRole) if item else None
+
+    def _update_selected_actions(self):
+        rows = self.table.selectionModel().selectedRows()
+        selected = self.table.item(rows[0].row(), 5) if rows else None
+        status = selected.text() if selected is not None and self._selected_id() is not None else None
+        draft_actions = {"Edit Draft", "Cancel Draft", "Issue"}
+        for name, button in self._action_buttons.items():
+            matching_state = (
+                status == "Draft" if name in draft_actions else
+                status == "Issued" if name == "Void Issued" else status is not None
+            )
+            button.setEnabled(matching_state and getattr(self, "_allowed_actions", {}).get(name, False))
 
     def _create(self):
         dialog = SalesInvoiceForm(self)

@@ -149,6 +149,7 @@ def test_purchase_read_denies_expired_logged_out_inactive_and_revoked_actors(
         )
         with pytest.raises(AuthorizationError):
             get_purchase_by_id(session, purchase_id, actor_context=clerk_context)
+        session.commit()
         denied = session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == clerk.id,
@@ -184,6 +185,7 @@ def test_purchase_read_denies_expired_logged_out_inactive_and_revoked_actors(
         session.commit()
         with pytest.raises(AuthorizationError):
             get_purchase_by_id(session, purchase_id, actor_context=revoked_context)
+        session.commit()
         assert session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == revoked.id,
@@ -314,6 +316,7 @@ def test_purchase_read_authorizes_before_purchase_select_and_returns_no_denied_d
             event.remove(session.get_bind(), "before_cursor_execute", record_sql)
 
         assert not any(" from purchases " in sql for sql in statements)
+        session.commit()
         assert session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == sales_user.id,

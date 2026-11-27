@@ -8,19 +8,20 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
+from ui.widgets import DataGrid
 
 from database.connection import get_db
-from services.security_service import AuthorizationError, current_actor_context, require_permission
+from services.security_service import actor_has_permission, AuthorizationError, current_actor_context
 from services.inventory_report_service import (
     generate_inventory_excel_report,
     generate_inventory_pdf_report,
@@ -56,10 +57,15 @@ class InventoryPage(QWidget):
         title.setObjectName("supplierPageTitle")
         subtitle = QLabel("Manage approved recovered stock, auditable movements, storage, and valuation.")
         subtitle.setObjectName("supplierPageSubtitle")
+        subtitle.setWordWrap(True)
         titles.addWidget(title)
         titles.addWidget(subtitle)
         header.addLayout(titles)
         header.addStretch()
+        self.btn_refresh = QPushButton("Refresh")
+        self.btn_refresh.setObjectName("secondaryButton")
+        self.btn_refresh.clicked.connect(self.load_inventory)
+        header.addWidget(self.btn_refresh)
         self.btn_export = QPushButton("Export PDF / Excel")
         self.btn_export.setObjectName("secondaryButton")
         self.btn_export.clicked.connect(self._export_report)
@@ -100,18 +106,20 @@ class InventoryPage(QWidget):
             card = QFrame()
             card.setObjectName("metricCard")
             card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(10, 6, 10, 6)
+            card_layout.setContentsMargins(8, 4, 8, 4)
+            card_layout.setSpacing(2)
             title_label = QLabel(label)
             title_label.setObjectName("metricTitle")
             value = QLabel("0")
             value.setObjectName("metricBigValue")
             card_layout.addWidget(title_label)
             card_layout.addWidget(value)
-            metrics_layout.addWidget(card, index // 4, index % 4)
+            metrics_layout.addWidget(card, index // 5, index % 5)
             self.metric_labels[key] = value
         layout.addWidget(metric_frame)
         self.lbl_weight_note = QLabel()
         self.lbl_weight_note.setObjectName("muted")
+        self.lbl_weight_note.setWordWrap(True)
         layout.addWidget(self.lbl_weight_note)
 
         filters = QFrame()
@@ -173,12 +181,17 @@ class InventoryPage(QWidget):
             "Physical", "Reserved", "Available", "Unit", "Total Weight (kg)", "Weight Status", "Condition",
             "Cost Price", "Est. Selling Price", "Location", "Min. Stock", "Status",
         ]
-        self.table = QTableWidget(0, len(headers))
+        self.table = DataGrid(0, len(headers))
+        self.table.setMinimumHeight(94)
         self.table.setHorizontalHeaderLabels(headers)
-        header = self.table.horizontalHeader()
-        for col in range(len(headers)):
-            header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.set_column_layout(
+            minimums={
+                0: 92, 1: 164, 2: 135, 3: 105, 4: 94, 5: 62,
+                6: 68, 7: 72, 8: 52, 9: 105, 10: 96,
+            },
+            compact=(0, 8, 10, 16),
+            stretch=(1, 2, 3, 4),
+        )
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
         self.table.setAlternatingRowColors(True)
@@ -187,36 +200,44 @@ class InventoryPage(QWidget):
         self.table.setObjectName("supplierTable")
         self.table.itemSelectionChanged.connect(self._selection_changed)
         self.table.doubleClicked.connect(lambda _: self._view_details())
-        layout.addWidget(self.table, 3)
-
         recent_title = QLabel("Recent Stock Movements")
         recent_title.setObjectName("filterLabel")
-        layout.addWidget(recent_title)
-        self.table_recent = QTableWidget(0, 8)
+        self.table_recent = DataGrid(0, 8)
+        self.table_recent.setMinimumHeight(112)
         self.table_recent.setHorizontalHeaderLabels([
             "ID", "Date", "Part ID / Name", "Type", "Quantity change", "Weight change",
             "Reference", "Responsible user",
         ])
-        self.table_recent.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table_recent.setMaximumHeight(175)
+        self.table_recent.set_column_layout(
+            minimums={0: 44, 1: 119, 2: 180, 3: 130, 4: 111, 5: 100, 6: 158, 7: 183},
+            compact=(0, 1, 3),
+            stretch=(2, 6, 7),
+        )
         self.table_recent.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table_recent.setSelectionMode(QTableWidget.NoSelection)
+        self.table_recent.setVerticalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
         self.table_recent.verticalHeader().setVisible(False)
-        layout.addWidget(self.table_recent, 1)
+        recent_panel = QWidget()
+        recent_layout = QVBoxLayout(recent_panel)
+        recent_layout.setContentsMargins(0, 0, 0, 0)
+        recent_layout.setSpacing(6)
+        recent_layout.addWidget(recent_title)
+        recent_layout.addWidget(self.table_recent)
+        tables = QSplitter(Qt.Orientation.Vertical)
+        tables.setChildrenCollapsible(False)
+        tables.addWidget(self.table)
+        tables.addWidget(recent_panel)
+        tables.setStretchFactor(0, 3)
+        tables.setStretchFactor(1, 2)
+        tables.setSizes([180, 145])
+        layout.addWidget(tables, 1)
         self.btn_add.setEnabled(self._has_permission("inventory.manage"))
         self.btn_export.setEnabled(self._has_permission("inventory.view"))
 
     @staticmethod
     def _has_permission(permission_code: str) -> bool:
-        actor_context = current_actor_context()
-        if actor_context is None:
-            return False
-        try:
-            with get_db() as db:
-                require_permission(actor_context, permission_code, db_session=db)
-            return True
-        except AuthorizationError:
-            return False
+        with get_db() as session:
+            return actor_has_permission(current_actor_context(), permission_code, db_session=session)
 
     def load_inventory(self, *_):
         actor_context = current_actor_context()
@@ -254,6 +275,7 @@ class InventoryPage(QWidget):
                 item_rows = [
                     {
                         "id": item.id,
+                        "active": item.is_active,
                         "values": [
                             item.part_code,
                             item.part_name,
@@ -302,11 +324,13 @@ class InventoryPage(QWidget):
             self.combo_category.clear()
             self.combo_category.addItem("All categories", "ALL")
             self.combo_category.blockSignals(False)
+            self.btn_refresh.setEnabled(False)
             self.btn_add.setEnabled(False)
             self.btn_export.setEnabled(False)
             self._selection_changed()
             return
         self.lbl_access_error.hide()
+        self.btn_refresh.setEnabled(True)
         self.btn_add.setEnabled(self._has_permission("inventory.manage"))
         self.btn_export.setEnabled(self._has_permission("inventory.view"))
         self.lbl_count.setText(f"Showing {len(item_rows)} inventory items")
@@ -327,6 +351,7 @@ class InventoryPage(QWidget):
         for row, item in enumerate(item_rows):
             code_item = QTableWidgetItem(str(item["values"][0]))
             code_item.setData(Qt.UserRole, item["id"])
+            code_item.setData(Qt.UserRole + 1, item["active"])
             self.table.setItem(row, 0, code_item)
             for col, value in enumerate(item["values"][1:], start=1):
                 self.table.setItem(row, col, QTableWidgetItem(str(value)))
@@ -354,10 +379,12 @@ class InventoryPage(QWidget):
         selected = self.table.selectionModel().selectedRows()
         self.selected_item_id = None
         enabled = False
+        active = False
         if selected:
             code_item = self.table.item(selected[0].row(), 0)
             self.selected_item_id = code_item.data(Qt.UserRole) if code_item else None
             enabled = self.selected_item_id is not None
+            active = code_item is not None and bool(code_item.data(Qt.UserRole + 1))
         self.btn_details.setEnabled(
             enabled and self._has_permission("inventory.view")
         )
@@ -365,10 +392,10 @@ class InventoryPage(QWidget):
             enabled and self._has_permission("inventory.manage")
         )
         self.btn_record_movement.setEnabled(
-            enabled and self._has_permission("inventory.adjust")
+            enabled and active and self._has_permission("inventory.adjust")
         )
         self.btn_deactivate.setEnabled(
-            enabled and self._has_permission("inventory.manage")
+            enabled and active and self._has_permission("inventory.manage")
         )
 
     def _add_item(self):

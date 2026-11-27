@@ -1021,6 +1021,27 @@ def reverse_approved_dismantling_entry(
     return entry
 
 
+def list_dismantling_stock_movements(
+    session: Session, entry_id: int, *, actor_context: ActorContext
+) -> list[tuple[datetime, str, str | None, Decimal, Decimal | None]]:
+    require_permission(actor_context, "dismantling.view", db_session=session)
+    require_permission(actor_context, "inventory.view", db_session=session)
+    rows = session.execute(
+        select(
+            StockMovement.movement_date, StockMovement.movement_type,
+            InventoryItem.part_name, StockMovement.quantity, StockMovement.weight,
+        )
+        .select_from(StockMovement)
+        .outerjoin(InventoryItem, InventoryItem.id == StockMovement.inventory_item_id)
+        .where(
+            StockMovement.reference_type == "DISMANTLING_ENTRY",
+            StockMovement.reference_id == entry_id,
+        )
+        .order_by(StockMovement.id)
+    )
+    return [tuple(row) for row in rows]
+
+
 def get_dismantling_by_id(
     session: Session, entry_id: int, *, actor_context: ActorContext
 ) -> DismantlingEntry | None:

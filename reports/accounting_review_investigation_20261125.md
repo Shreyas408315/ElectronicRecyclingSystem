@@ -1,0 +1,17 @@
+# Accounting source-event review investigation
+
+26 November 2026 · Acceptance snapshot cloned from `D:\ERS-Acceptance\acceptance.db`, SHA-256 `ae6a4d1d9ab2e3b52bdd1433e0fc167b24d1bffd770dbd6d72c0bb508a9e4531`. See [snapshot provenance](acceptance_database_discrepancy_investigation_20261125.md).
+
+## Verified events and proposed entries
+
+| Review and source | Stored reason, complete | Verified source and proposed corrective mapping |
+| --- | --- | --- |
+| 1 · Expense ID 1 · `POSTED` · `EXP-000001` | Required accounting mapping 'expense_category:communication & internet' is not configured. | Posted 2026-11-15, amount 100.00, tax 0.00, active Communication & Internet category. Map `expense_category:communication & internet` to active 5200 Communication and Internet, debit 100.00. Also map `control:expense_payables` to active 2020 Expense Payables, credit 100.00. |
+| 2 · Expense Payment ID 1 · `POSTED` · `EPAY-000001` | Required accounting mapping 'control:expense_payables' is not configured. | Posted 2026-11-15 for `EXP-000001`, Cash, 40.00. Map `control:expense_payables` to 2020, debit 40.00. Map `payment:cash:cash in hand` to active 1010 Cash in Hand, credit 40.00. |
+| 3 · Expense Payment ID 2 · `POSTED` · `EPAY-000002` | Required accounting mapping 'control:expense_payables' is not configured. | Posted 2026-11-15 for `EXP-000001`, Cash, 60.00. Use the same payable and cash mappings, with debit and credit of 60.00. |
+
+All review rows are Open. Their stored source references are null and the source identifiers above come from the source tables. The payment account names and transaction references are null. The [Cash key resolver](../services/accounting_posting_service.py#L32) uses Cash in Hand for a blank account. There are zero mapping rows, so each named dependency is missing. The three proposed account rows are active and have the expected Expense, Liability and Asset types. Both payments are distinct, link to the same expense, and sum to exactly 100.00. No duplicate exception or journal source keys were found. There are zero journals in the clone and no source matches or alternate event journals. The fourth review item in the older retest belongs to that separate database.
+
+**Verified root cause.** The category and payable keys are absent and explain the stored failures. The present code also requires the cash key for both payments and the payable key for the expense once its category mapping is resolved. Zero accounting periods are present. A later approved rehearsal must establish that the 2026-11-15 posting date is permitted under the intended fiscal settings. The cause of the missing global configuration and the business authorization for these mappings remain to be established.
+
+**Proposed order after approval.** Finance confirms the source records against the expense and cash evidence, approves the three account mappings and posting-period treatment, and rehearses on a fresh disposable clone. Validate one balanced source journal per event, expense before payments, net Expense Payables zero, Cash 100.00 credit and Expense 100.00 debit. Check exception disposition and repeat-run idempotency. Investigate any new validation outcome before considering a live action. The [builder](../services/accounting_posting_service.py#L262) and [source-event uniqueness check](../services/accounting_posting_service.py#L414) form the expected boundary. This investigation ran only queries. It performed no retry, journal posting, period change or source correction.

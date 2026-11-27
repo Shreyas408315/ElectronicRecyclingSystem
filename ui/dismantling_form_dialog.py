@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QGroupBox, QScrollArea, QWidget, QMessageBox, QFrame, QGridLayout,
     QTabWidget, QFileDialog
 )
+from ui.widgets import BoundedDialog, DataGrid
 from database.connection import get_db
 from database.models import DismantlingEntry
 from services.dismantling_service import (
@@ -22,11 +23,11 @@ from services.dismantling_service import (
     update_dismantling_entry,
 )
 from services.security_service import AuthorizationError, current_actor_context
-from services.security_service import require_permission
+from services.security_service import actor_has_permission
 from utils.validators import to_decimal, format_currency
 
 
-class DismantlingFormDialog(QDialog):
+class DismantlingFormDialog(BoundedDialog):
     """Dialog for creating or editing a dismantling batch entry with recovered components and scrap."""
     entry_saved = Signal(int)
 
@@ -295,7 +296,7 @@ class DismantlingFormDialog(QDialog):
         l_comp.addWidget(frame_add_c)
 
         # Table of components
-        self.table_comp = QTableWidget(0, 8)
+        self.table_comp = DataGrid(0, 8)
         self.table_comp.setHorizontalHeaderLabels([
             "Component", "Category", "Qty", "Unit", "Weight (kg)", "Condition", "Est. Total (₹)", "Storage Location"
         ])
@@ -395,7 +396,7 @@ class DismantlingFormDialog(QDialog):
         l_scrap.addWidget(frame_add_s)
 
         # Table of scrap items
-        self.table_scrap = QTableWidget(0, 6)
+        self.table_scrap = DataGrid(0, 6)
         self.table_scrap.setHorizontalHeaderLabels([
             "Scrap Type", "Classification", "Quantity", "Weight (kg)", "Est. Value (₹)", "Disposal Method"
         ])
@@ -424,7 +425,7 @@ class DismantlingFormDialog(QDialog):
         scrap_actions.addStretch()
         l_scrap.addLayout(scrap_actions)
 
-        self.tabs_recovery.addTab(tab_scrap, "Scrap & Waste (0)")
+        self.tabs_recovery.addTab(tab_scrap, "Scrap && Waste (0)")
 
         form_layout.addWidget(self.tabs_recovery)
 
@@ -550,16 +551,8 @@ class DismantlingFormDialog(QDialog):
 
     def _update_write_permissions(self):
         actor_context = current_actor_context()
-        allowed = False
-        if actor_context is not None:
-            try:
-                with get_db() as db:
-                    require_permission(
-                        actor_context, "dismantling.manage", db_session=db
-                    )
-                allowed = True
-            except AuthorizationError:
-                allowed = False
+        with get_db() as db:
+            allowed = actor_has_permission(actor_context, "dismantling.manage", db_session=db)
         self.btn_save_draft.setEnabled(allowed)
         self.btn_submit.setEnabled(allowed)
         if not allowed and self.lbl_error.isHidden():
@@ -829,7 +822,7 @@ class DismantlingFormDialog(QDialog):
             self.table_scrap.setItem(r, 3, QTableWidgetItem(f"{s['weight']:.2f} kg"))
             self.table_scrap.setItem(r, 4, QTableWidgetItem(f"₹ {s['estimated_value']:.2f}"))
             self.table_scrap.setItem(r, 5, QTableWidgetItem(s["disposal_method"] or "—"))
-        self.tabs_recovery.setTabText(1, f"Scrap & Waste ({len(self.scrap_data)})")
+        self.tabs_recovery.setTabText(1, f"Scrap && Waste ({len(self.scrap_data)})")
 
     def _recalculate_recovery_math(self):
         labour = to_decimal(self.spin_labour.value())

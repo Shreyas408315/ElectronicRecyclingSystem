@@ -4,23 +4,25 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QHeaderView, QGroupBox,
     QWidget, QFrame, QMessageBox, QTabWidget, QScrollArea, QGridLayout, QInputDialog
 )
+from ui.widgets import BoundedDialog, DataGrid
 from database.connection import get_db
 from database.models import DismantlingEntry
 from services.dismantling_service import (
     get_dismantling_by_id,
+    list_dismantling_stock_movements,
     approve_dismantling_entry,
     reject_dismantling_entry,
     reverse_approved_dismantling_entry,
 )
 from services.security_service import (
+    actor_has_permission,
     AuthorizationError,
     current_actor_context,
-    require_permission,
 )
 from utils.validators import format_currency
 
 
-class DismantlingDetailDialog(QDialog):
+class DismantlingDetailDialog(BoundedDialog):
     """Detailed view for a dismantling batch showing recovery stats, components, scrap, and inventory audit trail."""
     entry_updated = Signal(int)
 
@@ -50,6 +52,8 @@ class DismantlingDetailDialog(QDialog):
                 )
             except AuthorizationError:
                 self.entry_data = None
+                if hasattr(self, "tbl_movements"):
+                    self._clear_protected_content()
                 QMessageBox.warning(
                     self,
                     "Authentication Required",
@@ -242,7 +246,7 @@ class DismantlingDetailDialog(QDialog):
         l_comp = QVBoxLayout(tab_comp)
         l_comp.setContentsMargins(14, 12, 14, 12)
 
-        self.tbl_comp = QTableWidget(0, 7)
+        self.tbl_comp = DataGrid(0, 7)
         self.tbl_comp.setHorizontalHeaderLabels([
             "Component", "Category", "Qty", "Unit", "Weight (kg)", "Condition", "Est. Total (₹)"
         ])
@@ -265,7 +269,7 @@ class DismantlingDetailDialog(QDialog):
         l_scrap = QVBoxLayout(tab_scrap)
         l_scrap.setContentsMargins(14, 12, 14, 12)
 
-        self.tbl_scrap = QTableWidget(0, 5)
+        self.tbl_scrap = DataGrid(0, 5)
         self.tbl_scrap.setHorizontalHeaderLabels([
             "Scrap Type", "Classification", "Weight (kg)", "Est. Value (₹)", "Disposal Method"
         ])
@@ -279,7 +283,7 @@ class DismantlingDetailDialog(QDialog):
         self.tbl_scrap.setFixedHeight(180)
         self.tbl_scrap.setObjectName("styledTable")
         l_scrap.addWidget(self.tbl_scrap)
-        self.tabs.addTab(tab_scrap, "Scrap & Waste")
+        self.tabs.addTab(tab_scrap, "Scrap && Waste")
 
         # Tab 3: Inventory Integration & Stock Movement Audit
         tab_audit = QWidget()
@@ -297,7 +301,7 @@ class DismantlingDetailDialog(QDialog):
         box_aud_l.addWidget(self.lbl_audit_status)
         l_audit.addWidget(self.box_audit_notice)
 
-        self.tbl_movements = QTableWidget(0, 5)
+        self.tbl_movements = DataGrid(0, 5)
         self.tbl_movements.setHorizontalHeaderLabels([
             "Movement Date", "Movement Type", "Part Name", "Quantity", "Weight (kg)"
         ])
@@ -312,7 +316,7 @@ class DismantlingDetailDialog(QDialog):
         self.tbl_movements.setObjectName("styledTable")
         l_audit.addWidget(self.tbl_movements)
 
-        self.tabs.addTab(tab_audit, "Inventory & Stock Audit")
+        self.tabs.addTab(tab_audit, "Inventory && Stock Audit")
         body_layout.addWidget(self.tabs)
 
         # Remarks
@@ -440,7 +444,7 @@ class DismantlingDetailDialog(QDialog):
 
         # Populate Scrap
         scraps = d["scrap"]
-        self.tabs.setTabText(1, f"Scrap & Waste ({len(scraps)})")
+        self.tabs.setTabText(1, f"Scrap && Waste ({len(scraps)})")
         self.tbl_scrap.setRowCount(len(scraps))
         for r, s in enumerate(scraps):
             self.tbl_scrap.setItem(r, 0, QTableWidgetItem(s["type"]))
@@ -482,40 +486,40 @@ class DismantlingDetailDialog(QDialog):
         )
 
     def _has_permission(self, permission_code: str) -> bool:
-        actor_context = current_actor_context()
-        if actor_context is None:
-            return False
-        try:
-            with get_db() as db:
-                require_permission(
-                    actor_context, permission_code, db_session=db
-                )
-            return True
-        except AuthorizationError:
-            return False
+        with get_db() as session:
+            return actor_has_permission(current_actor_context(), permission_code, db_session=session)
 
     def _load_stock_movements(self):
-        with get_db() as db:
-            from database.models import StockMovement, InventoryItem
-            from sqlalchemy import select
-            movements = list(
-                db.scalars(
-                    select(StockMovement)
-                    .where(StockMovement.reference_type == "DISMANTLING_ENTRY")
-                    .where(StockMovement.reference_id == self.entry_id)
-                    .order_by(StockMovement.id.asc())
-                ).all()
+        self.tbl_movements.setRowCount(0)
+        try:
+            with get_db() as db:
+                movements = list_dismantling_stock_movements(
+                    db, self.entry_id, actor_context=current_actor_context()
+                )
+        except AuthorizationError:
+            if not self._has_permission("dismantling.view"):
+                self._clear_protected_content()
+            return
+        self.tbl_movements.setRowCount(len(movements))
+        for row, (when, movement_type, name, quantity, weight) in enumerate(movements):
+            values = (
+                when.strftime("%d-%b-%Y %I:%M") if when else "—",
+                movement_type, name or "Item", f"{quantity:.2f}",
+                f"{weight:.2f} kg" if weight is not None else "—",
             )
-            self.tbl_movements.setRowCount(len(movements))
-            for r, m in enumerate(movements):
-                inv = db.get(InventoryItem, m.inventory_item_id)
-                p_name = inv.part_name if inv else "Item"
-                d_str = m.movement_date.strftime("%d-%b-%Y %I:%M") if m.movement_date else "—"
-                self.tbl_movements.setItem(r, 0, QTableWidgetItem(d_str))
-                self.tbl_movements.setItem(r, 1, QTableWidgetItem(m.movement_type))
-                self.tbl_movements.setItem(r, 2, QTableWidgetItem(p_name))
-                self.tbl_movements.setItem(r, 3, QTableWidgetItem(f"{m.quantity:.2f}"))
-                self.tbl_movements.setItem(r, 4, QTableWidgetItem(f"{m.weight:.2f} kg"))
+            for column, value in enumerate(values):
+                self.tbl_movements.setItem(row, column, QTableWidgetItem(value))
+
+    def _clear_protected_content(self):
+        self.entry_data = None
+        self.setWindowTitle("Dismantling Batch")
+        for label in self.findChildren(QLabel):
+            label.clear()
+        for table in (self.tbl_movements, self.tbl_comp, self.tbl_scrap):
+            table.setRowCount(0)
+        for button in (self.btn_edit, self.btn_reject, self.btn_reverse, self.btn_approve):
+            button.setVisible(False)
+        self.reject()
 
     def _edit_entry(self):
         from ui.dismantling_form_dialog import DismantlingFormDialog

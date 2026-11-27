@@ -215,6 +215,7 @@ def test_recent_purchases_authorizes_before_query_and_records_denial(
             event.remove(session.get_bind(), "before_cursor_execute", record_purchase_query)
 
         assert purchase_queries == []
+        session.commit()
         assert session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == clerk.id,

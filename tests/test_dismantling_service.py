@@ -839,6 +839,7 @@ def test_get_dismantling_by_id_denies_role_without_permission_before_record_quer
         event.remove(engine, "before_cursor_execute", record_statement)
 
     assert not any("select" in sql and "dismantling_entries" in sql for sql in statements)
+    db_session.commit()
     assert db_session.query(UserAuditEvent).filter_by(action="authorization_denied").count() == 1
 
 

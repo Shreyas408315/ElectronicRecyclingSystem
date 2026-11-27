@@ -5,9 +5,10 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QDateEdit, QCheckBox, QTableWidget,
-    QTableWidgetItem, QHeaderView, QFrame, QMessageBox, QMenu,
+    QTableWidgetItem, QFrame, QMessageBox, QMenu,
     QFileDialog, QInputDialog
 )
+from ui.widgets import DataGrid
 from database.connection import get_db
 from services.dismantling_service import (
     list_dismantling_entries,
@@ -25,9 +26,9 @@ from services.dismantling_report_service import (
 from ui.dismantling_form_dialog import DismantlingFormDialog
 from ui.dismantling_detail_dialog import DismantlingDetailDialog
 from services.security_service import (
+    actor_has_permission,
     AuthorizationError,
     current_actor_context,
-    require_permission,
 )
 from utils.validators import format_currency
 
@@ -122,18 +123,16 @@ class DismantlingPage(QWidget):
         recent_title = QLabel("Recent Dismantling Activities")
         recent_title.setObjectName("filterLabel")
         recent_layout.addWidget(recent_title)
-        self.table_recent = QTableWidget()
+        self.table_recent = DataGrid()
         self.table_recent.setColumnCount(6)
         self.table_recent.setHorizontalHeaderLabels([
             "Batch ID", "Date", "Purchase ID", "Category", "Qty", "Status"
         ])
-        recent_header = self.table_recent.horizontalHeader()
-        recent_header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        recent_header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        recent_header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        recent_header.setSectionResizeMode(3, QHeaderView.Stretch)
-        recent_header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        recent_header.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        self.table_recent.set_column_layout(
+            minimums={0: 104, 1: 108, 2: 105, 3: 145, 4: 65, 5: 114},
+            compact=(0, 1, 2, 5),
+            stretch=(3,),
+        )
         self.table_recent.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table_recent.setSelectionMode(QTableWidget.NoSelection)
         self.table_recent.verticalHeader().setVisible(False)
@@ -260,7 +259,7 @@ class DismantlingPage(QWidget):
         main_layout.addLayout(toolbar)
 
         # 5. Dismantling Entries Table
-        self.table = QTableWidget()
+        self.table = DataGrid()
         self.table.setColumnCount(11)
         self.table.setHorizontalHeaderLabels([
             "Batch ID",
@@ -276,18 +275,11 @@ class DismantlingPage(QWidget):
             "Status",
         ])
 
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.Stretch)
-        header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(6, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(7, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(8, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(9, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(10, QHeaderView.ResizeToContents)
+        self.table.set_column_layout(
+            minimums={0: 101, 1: 104, 2: 100, 3: 123, 10: 122},
+            compact=(0, 1, 2, 10),
+            stretch=(3,),
+        )
 
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
@@ -322,17 +314,8 @@ class DismantlingPage(QWidget):
         return {"frame": card, "val_label": v_lbl}
 
     def _has_permission(self, permission_code: str) -> bool:
-        actor_context = current_actor_context()
-        if actor_context is None:
-            return False
-        try:
-            with get_db() as db:
-                require_permission(
-                    actor_context, permission_code, db_session=db
-                )
-            return True
-        except AuthorizationError:
-            return False
+        with get_db() as session:
+            return actor_has_permission(current_actor_context(), permission_code, db_session=session)
 
     def _toggle_date_filter(self, enabled: bool):
         self.date_from.setEnabled(enabled)

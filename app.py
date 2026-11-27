@@ -1,16 +1,45 @@
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEvent, QObject, QTimer
 from PySide6.QtWidgets import QApplication
 from database.connection import initialize_database
 from ui.main_window import MainWindow
 from ui.auth_dialogs import FirstRunAdministratorDialog, LoginDialog
+from ui.presentation import apply_application_style
 from database.connection import get_db
-from services.security_service import is_session_locked, needs_first_run_setup
+from services.security_service import (
+    current_actor_context, is_session_locked, needs_first_run_setup,
+    record_session_activity,
+)
+
+
+class _SessionInputFilter(QObject):
+    _ACTIVITY_EVENTS = {
+        QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress,
+        QEvent.Type.Wheel, QEvent.Type.TouchBegin,
+    }
+
+    def eventFilter(self, watched, event):
+        if event.spontaneous() and event.type() in self._ACTIVITY_EVENTS:
+            actor = current_actor_context()
+            if actor is not None:
+                record_session_activity(actor_context=actor)
+        return super().eventFilter(watched, event)
+
+
+def _lock_expired_window(window):
+    if not window.isVisible() or not is_session_locked():
+        return False
+    window.hide()
+    window.clear_protected_page_state()
+    return True
+
 
 def main():
     initialize_database()
     app = QApplication([])
     app.setApplicationName("Electronic Recycling Factory")
-    app.setStyle("Fusion")
+    apply_application_style(app)
+    activity_filter = _SessionInputFilter(app)
+    app.installEventFilter(activity_filter)
     with get_db() as session:
         first_run = needs_first_run_setup(session)
     if first_run:
@@ -27,10 +56,8 @@ def main():
     # rather than retaining a recoverable credential or token on disk.
     def check_session_lock():
         nonlocal window
-        if not is_session_locked() or not window.isVisible():
+        if not _lock_expired_window(window):
             return
-        window.clear_protected_page_state()
-        window.hide()
         relogin = LoginDialog()
         if relogin.exec() == relogin.DialogCode.Accepted:
             window.close()

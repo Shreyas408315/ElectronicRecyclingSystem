@@ -5,12 +5,12 @@ from uuid import uuid4
 
 import pytest
 from openpyxl import load_workbook
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, delete, func, inspect, select
 from sqlalchemy.orm import sessionmaker
 
 from database.connection import Base
 from database.models import (
-    Account, AccountingException, JournalEntry, JournalLine, Permission,
+    Account, AccountingException, AccountingPeriod, JournalEntry, JournalLine, Permission,
     Purchase, Role, RolePermission, UserRole,
 )
 from services.account_service import (
@@ -30,7 +30,7 @@ from services.accounting_report_service import (
 )
 from services.journal_service import (
     AccountingValidationError, create_draft_journal, get_journal_by_id,
-    post_journal, reverse_journal, update_draft_journal,
+    post_journal, reverse_journal, update_draft_journal, validate_journal,
 )
 from services.purchase_service import create_purchase
 from services.customer_service import create_customer
@@ -104,6 +104,55 @@ def test_default_chart_and_period_generation_are_idempotent(db_session):
     assert period.start_date == date(2026, 11, 1)
     assert period.end_date == date(2026, 11, 30)
     assert ensure_accounting_period(db_session, date(2026, 11, 5)).id == period.id
+
+
+def test_auditor_journal_validation_never_provisions_periods(db_session):
+    session = db_session
+    admin = session.info["actor_context"]
+    accounts = _accounts(session)
+    day = date(2026, 11, 5)
+    journal = create_draft_journal(
+        session, journal_date=day, description="Test period lookup",
+        lines=[
+            {"account_id": accounts["cash"].id, "debit": "100.25"},
+            {"account_id": accounts["owners_capital"].id, "credit": "100.25"},
+        ],
+    )
+    user = create_user(
+        session, actor_context=admin, username="journal-auditor",
+        password="Test-journal-auditor-2026!", full_name="Journal Auditor",
+        role_names=["Read-only Auditor"],
+    )
+    auditor = authenticate(session, user.username, "Test-journal-auditor-2026!")
+    journal_id = journal.id
+    session.commit()
+    count = select(func.count()).select_from(AccountingPeriod)
+    before = session.scalar(count)
+    valid = validate_journal(session, journal_id, actor_context=auditor)
+    assert valid["balanced"] and valid["period_error"] is None
+    assert valid["period"].status == "Open"
+    session.commit()
+    assert session.scalar(count) == before
+
+    close_accounting_period(session, valid["period"].id, "Test closure")
+    result = validate_journal(session, journal_id, actor_context=auditor)
+    assert result["period"].status == "Closed"
+    assert "closed" in result["period_error"]
+    session.rollback()
+
+    session.execute(delete(AccountingPeriod))
+    session.commit()
+    result = validate_journal(session, journal_id, actor_context=auditor)
+    assert result["balanced"] and result["period"] is None
+    assert "No accounting period" in result["period_error"]
+    session.commit()
+    assert session.scalar(count) == 0
+    with pytest.raises(AuthorizationError, match="accounting.periods.manage"):
+        ensure_accounting_period(session, day, actor_context=auditor)
+    session.rollback()
+    assert session.scalar(count) == 0
+    assert ensure_accounting_period(session, day, actor_context=admin).status == "Open"
+    logout(actor_context=auditor)
 
 
 def test_manual_journal_balancing_posting_reversal_and_period_lock(db_session):

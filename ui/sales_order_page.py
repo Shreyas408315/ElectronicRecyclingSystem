@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from ui.widgets import BoundedDialog, DataGrid, scroll_form_body
 from database.connection import get_db
 from database.models import InventoryItem, SalesOrder
 from services.customer_service import list_customers
@@ -65,7 +66,7 @@ def _trusted_actor_context():
     return actor_context
 
 
-class SalesOrderForm(QDialog):
+class SalesOrderForm(BoundedDialog):
     def __init__(self, parent=None, order_id: int | None = None):
         super().__init__(parent)
         self.order_id = order_id
@@ -187,7 +188,7 @@ class SalesOrderForm(QDialog):
         items_layout.addLayout(controls)
         self.item_combo.currentIndexChanged.connect(self._set_default_price)
         self._set_default_price()
-        self.line_table = QTableWidget(0, 8)
+        self.line_table = DataGrid(0, 8)
         self.line_table.setHorizontalHeaderLabels([
             "Part ID", "Component", "Qty", "Unit", "Unit price", "Discount", "Tax %", "Line total",
         ])
@@ -235,6 +236,7 @@ class SalesOrderForm(QDialog):
         buttons.addWidget(cancel)
         buttons.addWidget(save)
         layout.addLayout(buttons)
+        scroll_form_body(layout)
 
     @staticmethod
     def _number_box(minimum: float, maximum: float, decimals: int, value: float) -> QDoubleSpinBox:
@@ -438,7 +440,7 @@ class SalesOrderForm(QDialog):
         self.accept()
 
 
-class SalesOrderDetailDialog(QDialog):
+class SalesOrderDetailDialog(BoundedDialog):
     def __init__(self, parent=None, order_id: int = 0):
         super().__init__(parent)
         self.setWindowTitle("Sales Order Details")
@@ -485,7 +487,7 @@ class SalesOrderDetailDialog(QDialog):
         layout.addWidget(QLabel(
             "Order value is a commitment, not recognized sales revenue, an invoice, or a receivable."
         ))
-        table = QTableWidget(len(summary["items"]), 8)
+        table = DataGrid(len(summary["items"]), 8)
         table.setHorizontalHeaderLabels([
             "Part ID", "Component", "Ordered", "Fulfilled", "Reserved", "Unit", "Price", "Line total",
         ])
@@ -501,7 +503,7 @@ class SalesOrderDetailDialog(QDialog):
         table.setEditTriggers(QTableWidget.NoEditTriggers)
         layout.addWidget(table)
         layout.addWidget(QLabel("Reservation event history"))
-        reservation_table = QTableWidget(len(order.reservations), 5)
+        reservation_table = DataGrid(len(order.reservations), 5)
         reservation_table.setHorizontalHeaderLabels([
             "Event", "Part ID", "Quantity", "Date", "Reason",
         ])
@@ -515,7 +517,7 @@ class SalesOrderDetailDialog(QDialog):
         reservation_table.setEditTriggers(QTableWidget.NoEditTriggers)
         layout.addWidget(reservation_table)
         layout.addWidget(QLabel("Fulfilment history"))
-        fulfilments = QTableWidget(len(order.fulfilments), 4)
+        fulfilments = DataGrid(len(order.fulfilments), 4)
         fulfilments.setHorizontalHeaderLabels(["Fulfilment ID", "Date", "User", "Remarks"])
         for row, fulfilment in enumerate(order.fulfilments):
             for col, value in enumerate([
@@ -525,7 +527,7 @@ class SalesOrderDetailDialog(QDialog):
                 fulfilments.setItem(row, col, QTableWidgetItem(str(value)))
         layout.addWidget(fulfilments)
         layout.addWidget(QLabel("Status history"))
-        history = QTableWidget(len(order.status_history), 4)
+        history = DataGrid(len(order.status_history), 4)
         history.setHorizontalHeaderLabels(["From", "To", "Date", "Reason"])
         for row, event in enumerate(order.status_history):
             for col, value in enumerate([
@@ -535,7 +537,7 @@ class SalesOrderDetailDialog(QDialog):
                 history.setItem(row, col, QTableWidgetItem(str(value)))
         layout.addWidget(history)
         layout.addWidget(QLabel("Dispatch stock movement references"))
-        movements = QTableWidget(len(movement_rows), 6)
+        movements = DataGrid(len(movement_rows), 6)
         movements.setHorizontalHeaderLabels([
             "Movement ID", "Fulfilment", "Part ID", "Quantity", "Physical before", "Physical after",
         ])
@@ -552,9 +554,10 @@ class SalesOrderDetailDialog(QDialog):
         close = QPushButton("Close")
         close.clicked.connect(self.accept)
         layout.addWidget(close, alignment=Qt.AlignRight)
+        scroll_form_body(layout)
 
 
-class SalesOrderFulfilmentDialog(QDialog):
+class SalesOrderFulfilmentDialog(BoundedDialog):
     def __init__(self, parent=None, order_id: int = 0):
         super().__init__(parent)
         self.order_id = order_id
@@ -583,7 +586,7 @@ class SalesOrderFulfilmentDialog(QDialog):
             f"Order {order.order_code}: record only quantities actually dispatched. "
             "Physical stock is deducted transactionally."
         ))
-        table = QTableWidget(len(order.items), 5)
+        table = DataGrid(len(order.items), 5)
         table.setHorizontalHeaderLabels(["Part ID", "Component", "Remaining", "Reserved", "Dispatch now"])
         with get_db() as db:
             summary_by_id = {
@@ -632,6 +635,7 @@ class SalesOrderFulfilmentDialog(QDialog):
         buttons.addWidget(cancel)
         buttons.addWidget(save)
         layout.addLayout(buttons)
+        scroll_form_body(layout)
 
     def _save(self) -> None:
         quantities = {
@@ -776,7 +780,7 @@ class SalesOrderPage(QWidget):
         layout.addLayout(toolbar)
 
         headers = ["Order ID", "Customer", "Order Date", "Expected Delivery", "Order Total", "Progress", "Status"]
-        self.table = QTableWidget(0, len(headers))
+        self.table = DataGrid(0, len(headers))
         self.table.setHorizontalHeaderLabels(headers)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)

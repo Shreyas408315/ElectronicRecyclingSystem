@@ -46,6 +46,7 @@ def test_generate_supplier_code_rejects_lifecycle_and_permission_denials_with_au
         clerk_context = authenticate(session, "code-clerk", "Code-clerk-password-2026!")
         with pytest.raises(AuthorizationError):
             generate_next_supplier_code(session, actor_context=clerk_context)
+        session.commit()
         assert session.query(UserAuditEvent).filter_by(
             user_id=clerk.id, action="authorization_denied", module="Security"
         ).count() == 1
@@ -72,6 +73,7 @@ def test_generate_supplier_code_rejects_lifecycle_and_permission_denials_with_au
         session.commit()
         with pytest.raises(AuthorizationError):
             generate_next_supplier_code(session, actor_context=revoked_context)
+        session.commit()
         assert session.query(UserAuditEvent).filter_by(
             user_id=revoked.id, action="authorization_denied", module="Security"
         ).count() == 1

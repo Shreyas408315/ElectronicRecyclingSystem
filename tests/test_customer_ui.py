@@ -144,8 +144,8 @@ def test_relogin_creates_pages_for_new_actor_without_old_customer_data(
     second_window = MainWindow(current_user=second_actor)
     second_window.nav.setCurrentRow(5)
     assert second_window.current_user.user_id == second_actor.user_id
-    assert second_window.customer_page.table.rowCount() == 0
-    assert second_window.customer_page.lbl_access_error.text()
+    assert second_window.customer_page is None
+    assert second_window.nav.isRowHidden(5)
 
     logout(actor_context=second_actor)
     second_window.close()

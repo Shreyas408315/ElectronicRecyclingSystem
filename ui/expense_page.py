@@ -9,10 +9,11 @@ from PySide6.QtWidgets import (
     QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
+from ui.widgets import BoundedDialog, DataGrid, scroll_form_body
 from sqlalchemy import select
 
 from database.connection import get_db
-from database.models import ExpenseCategory, Supplier
+from database.models import Supplier
 from services.expense_common import (
     ExpenseValidationError,
     PAYMENT_METHODS,
@@ -36,6 +37,7 @@ from services.expense_service import (
     create_expense_category,
     deactivate_expense_category,
     get_expense_by_id,
+    get_expense_category_edit_fields,
     list_expense_categories,
     list_expenses,
     post_expense,
@@ -45,6 +47,7 @@ from services.expense_service import (
 )
 from services.settings_service import get_active_payment_accounts
 from services.security_service import (
+    actor_has_permission,
     AuthorizationError,
     current_actor_context,
     require_permission,
@@ -63,14 +66,8 @@ def _actor_context():
 
 
 def _has_permission(permission_code: str) -> bool:
-    try:
-        with get_db() as db:
-            require_permission(
-                _actor_context(), permission_code, db_session=db
-            )
-        return True
-    except AuthorizationError:
-        return False
+    with get_db() as session:
+        return actor_has_permission(current_actor_context(), permission_code, db_session=session)
 
 
 def _optional_date(control: QDateEdit) -> date | None:
@@ -78,12 +75,12 @@ def _optional_date(control: QDateEdit) -> date | None:
     return None if value == _NO_DATE.toPython() else value
 
 
-class ExpenseCategoryDialog(QDialog):
+class ExpenseCategoryDialog(BoundedDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Expense Categories")
         layout = QVBoxLayout(self)
-        self.table = QTableWidget(0, 3)
+        self.table = DataGrid(0, 3)
         self.table.setHorizontalHeaderLabels(["Category", "Description", "Status"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -146,27 +143,44 @@ class ExpenseCategoryDialog(QDialog):
         category_id = self._selected()
         if category_id is None:
             return
-        with get_db() as db:
-            category = db.get(ExpenseCategory, category_id)
-            current_name, current_description = category.name, category.description or ""
+        try:
+            with get_db() as db:
+                fields = get_expense_category_edit_fields(
+                    db, category_id, actor_context=_actor_context()
+                )
+        except AuthorizationError as exc:
+            self._lose_category_access(exc)
+            return
+        if fields is None:
+            return
+        current_name, current_description = fields
         name, ok = QInputDialog.getText(self, "Edit category", "Category name:", text=current_name)
         if not ok:
             return
         description, ok = QInputDialog.getText(
-            self, "Edit category", "Description:", text=current_description
+            self, "Edit category", "Description:", text=current_description or ""
         )
         if not ok:
             return
         try:
             from services.expense_service import update_expense_category
             with get_db() as db:
+                actor_context = _actor_context()
+                require_permission(actor_context, "expenses.view", db_session=db)
                 update_expense_category(
                     db, category_id, name=name, description=description,
-                    actor_context=_actor_context(),
+                    actor_context=actor_context,
                 )
             self.load_data()
+        except AuthorizationError as exc:
+            self._lose_category_access(exc)
         except Exception as exc:
             QMessageBox.warning(self, "Could not edit category", str(exc))
+
+    def _lose_category_access(self, error: AuthorizationError):
+        self.table.setRowCount(0)
+        self.reject()
+        QMessageBox.warning(self.parentWidget(), "Access denied", str(error))
 
     def _deactivate(self):
         category_id = self._selected()
@@ -188,7 +202,7 @@ class ExpenseCategoryDialog(QDialog):
             QMessageBox.warning(self, "Could not deactivate category", str(exc))
 
 
-class ExpenseFormDialog(QDialog):
+class ExpenseFormDialog(BoundedDialog):
     def __init__(self, parent=None, expense_id: int | None = None):
         super().__init__(parent)
         self.expense_id = expense_id
@@ -238,7 +252,7 @@ class ExpenseFormDialog(QDialog):
         form.addRow("Supporting document", attach_row)
         root.addLayout(form)
 
-        self.items = QTableWidget(0, 7)
+        self.items = DataGrid(0, 7)
         self.items.setHorizontalHeaderLabels([
             "Line description", "Quantity", "Unit", "Unit price",
             "Discount", "Tax %", "Category",
@@ -278,6 +292,7 @@ class ExpenseFormDialog(QDialog):
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+        scroll_form_body(root)
         self._load_choices()
         if expense_id:
             self._load_expense()
@@ -417,7 +432,7 @@ class ExpenseFormDialog(QDialog):
             self._submitting = False
 
 
-class ExpensePaymentDialog(QDialog):
+class ExpensePaymentDialog(BoundedDialog):
     def __init__(self, parent, expense_id: int):
         super().__init__(parent)
         self.expense_id = expense_id
@@ -493,7 +508,7 @@ class ExpensePaymentDialog(QDialog):
             QMessageBox.warning(self, "Could not record payment", str(exc))
 
 
-class ExpenseDetailDialog(QDialog):
+class ExpenseDetailDialog(BoundedDialog):
     def __init__(self, parent, expense_id: int):
         super().__init__(parent)
         self.expense_id = expense_id
@@ -546,7 +561,7 @@ class ExpenseDetailDialog(QDialog):
             )
             expense_history = [(h.event_type, h.from_status, h.to_status, h.reason, h.created_at) for h in expense.history]
         if self.items_data:
-            lines = QTableWidget(len(self.items_data), 7)
+            lines = DataGrid(len(self.items_data), 7)
             lines.setHorizontalHeaderLabels([
                 "Description", "Qty", "Unit", "Rate", "Discount", "Tax", "Total",
             ])
@@ -555,7 +570,7 @@ class ExpenseDetailDialog(QDialog):
                     lines.setItem(row, col, QTableWidgetItem(str(value)))
             lines.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
             layout.addWidget(lines)
-        self.payments_table = QTableWidget(len(payments), 6)
+        self.payments_table = DataGrid(len(payments), 6)
         self.payments_table.setHorizontalHeaderLabels([
             "Payment ID", "Date", "Amount", "Method", "Reference", "Status",
         ])
@@ -572,7 +587,7 @@ class ExpenseDetailDialog(QDialog):
         self.payments_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         layout.addWidget(QLabel("Expense payment history"))
         layout.addWidget(self.payments_table)
-        self.history_table = QTableWidget(len(expense_history), 5)
+        self.history_table = DataGrid(len(expense_history), 5)
         self.history_table.setHorizontalHeaderLabels(["Event", "From", "To", "Reason", "Date"])
         for row, values in enumerate(expense_history):
             for col, value in enumerate(values):
@@ -588,7 +603,8 @@ class ExpenseDetailDialog(QDialog):
         )
         self.payment_button.clicked.connect(self._record_payment)
         self.void_payment_button = QPushButton("Void Selected Payment")
-        self.void_payment_button.setEnabled(_has_permission("expenses.void"))
+        can_void_payment = _has_permission("expenses.void")
+        self.void_payment_button.setEnabled(False)
         self.void_payment_button.clicked.connect(self._void_payment)
         self.view_payment_button = QPushButton("View Payment History")
         self.view_payment_button.setEnabled(_has_permission("expenses.view"))
@@ -603,6 +619,18 @@ class ExpenseDetailDialog(QDialog):
         ):
             actions.addWidget(button)
         layout.addLayout(actions)
+        self.payments_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.payments_table.setSelectionMode(QTableWidget.SingleSelection)
+
+        def update_payment_actions():
+            selected = self.payments_table.selectionModel().selectedRows()
+            status = self.payments_table.item(selected[0].row(), 5) if selected else None
+            self.void_payment_button.setEnabled(
+                can_void_payment and status is not None and status.text() == "Posted"
+            )
+
+        self.payments_table.itemSelectionChanged.connect(update_payment_actions)
+        scroll_form_body(layout)
 
     def _record_payment(self):
         dialog = ExpensePaymentDialog(self, self.expense_id)
@@ -819,13 +847,15 @@ class ExpensePage(QWidget):
         self.post_expense_button = action_buttons["Post"]
         self.void_expense_button = action_buttons["Void"]
         layout.addLayout(actions)
-        self.table = QTableWidget(0, 10)
+        self.table = DataGrid(0, 10)
         self.table.setHorizontalHeaderLabels([
             "Expense ID", "Date", "Title", "Category", "Payee",
             "Total", "Paid", "Outstanding", "Payment status", "Status",
         ])
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.itemSelectionChanged.connect(self._update_selected_actions)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.doubleClicked.connect(lambda *_: self._details())
         layout.addWidget(self.table, 1)
@@ -855,11 +885,13 @@ class ExpensePage(QWidget):
             has_view = _has_permission("expenses.view")
             self.category_button.setEnabled(_has_permission("expenses.manage"))
             self.report_button.setEnabled(has_view)
-            self.details_button.setEnabled(has_view)
             self.add_expense_button.setEnabled(_has_permission("expenses.manage"))
-            self.edit_expense_button.setEnabled(_has_permission("expenses.manage"))
-            self.post_expense_button.setEnabled(_has_permission("expenses.post"))
-            self.void_expense_button.setEnabled(_has_permission("expenses.void"))
+            self._action_grants = {
+                "view": has_view,
+                "manage": self.add_expense_button.isEnabled(),
+                "post": has_view and _has_permission("expenses.post"),
+                "void": has_view and _has_permission("expenses.void"),
+            }
             if not has_view:
                 self.table.setRowCount(0)
                 for label in self.metrics.values():
@@ -926,9 +958,12 @@ class ExpensePage(QWidget):
                             }.get(str(value))
                             if color:
                                 cell.setForeground(QColor(color))
+                        elif column == 9:
+                            cell.setData(Qt.UserRole + 1, paid > 0)
                         self.table.setItem(row, column, cell)
             self.count_label.setText(f"Showing {len(expenses)} expenses")
         except AuthorizationError as exc:
+            self._action_grants = {}
             self.table.setRowCount(0)
             for label in self.metrics.values():
                 label.clear()
@@ -940,10 +975,25 @@ class ExpensePage(QWidget):
             QMessageBox.critical(self, "Could not load expenses", str(exc))
         finally:
             self._loading = False
+            self._update_selected_actions()
+
+    def _update_selected_actions(self):
+        grants = getattr(self, "_action_grants", {})
+        rows = self.table.selectionModel().selectedRows()
+        cell = self.table.item(rows[0].row(), 9) if rows else None
+        status = cell.text() if cell is not None else None
+        can_view = bool(grants.get("view")) and status is not None
+        self.details_button.setEnabled(can_view)
+        self.edit_expense_button.setEnabled(can_view and status == "Draft" and bool(grants.get("manage")))
+        self.post_expense_button.setEnabled(can_view and status == "Draft" and bool(grants.get("post")))
+        self.void_expense_button.setEnabled(
+            can_view and status in ("Draft", "Posted")
+            and not cell.data(Qt.UserRole + 1) and bool(grants.get("void"))
+        )
 
     def _selected_id(self) -> int | None:
-        row = self.table.currentRow()
-        item = self.table.item(row, 0) if row >= 0 else None
+        rows = self.table.selectionModel().selectedRows()
+        item = self.table.item(rows[0].row(), 0) if rows else None
         return item.data(Qt.UserRole) if item else None
 
     def _create(self):

@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from ui.widgets import BoundedDialog, DataGrid
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -30,7 +31,7 @@ from services.security_service import (
 )
 
 
-class CreateUserDialog(QDialog):
+class CreateUserDialog(BoundedDialog):
     def __init__(self, actor_context: ActorContext, parent=None):
         super().__init__(parent)
         self.actor_context = actor_context
@@ -181,7 +182,7 @@ class SecurityPage(QWidget):
         controls.addWidget(self.create_button)
         layout.addLayout(controls)
 
-        self.table = QTableWidget(0, 4)
+        self.table = DataGrid(0, 4)
         self.table.setHorizontalHeaderLabels(
             ["Username", "Full name", "Status", "Roles"]
         )

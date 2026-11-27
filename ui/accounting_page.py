@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSpinBox, QDoubleSpinBox, QTabWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
+from ui.widgets import BoundedDialog, DataGrid, scroll_form_body
 from sqlalchemy import select
 
 from database.connection import get_db
@@ -19,7 +20,7 @@ from database.models import (
 from services.account_service import (
     close_accounting_period, configure_account_mapping, create_account,
     deactivate_account, update_account,
-    ensure_accounting_period, list_account_mappings, list_accounting_periods,
+    ensure_accounting_period, get_account_edit_fields, list_account_mappings, list_accounting_periods,
     list_accounts, reopen_accounting_period, seed_default_accounts,
     set_fiscal_year_start,
 )
@@ -71,7 +72,7 @@ def _permission_codes(db, user_id: int) -> set[str]:
     ))
 
 
-class ManualJournalDialog(QDialog):
+class ManualJournalDialog(BoundedDialog):
     def __init__(self, accounts: list[Account], parent=None, journal=None):
         super().__init__(parent)
         self.journal = journal
@@ -92,7 +93,7 @@ class ManualJournalDialog(QDialog):
         form.addRow("Reference (optional):", self.reference)
         layout.addLayout(form)
         self.lines: list[tuple[QComboBox, QDoubleSpinBox, QDoubleSpinBox]] = []
-        grid = QTableWidget(6, 3)
+        grid = DataGrid(6, 3)
         grid.setHorizontalHeaderLabels(["Account", "Debit", "Credit"])
         grid.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         for row in range(6):
@@ -121,6 +122,7 @@ class ManualJournalDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        scroll_form_body(layout)
 
     def payload(self) -> dict:
         rows = []
@@ -175,8 +177,8 @@ class AccountingPage(QWidget):
         self.load_data()
 
     @staticmethod
-    def _table(headers: list[str]) -> QTableWidget:
-        table = QTableWidget(0, len(headers))
+    def _table(headers: list[str], *, adaptive_columns=True) -> QTableWidget:
+        table = DataGrid(0, len(headers), adaptive_columns=adaptive_columns)
         table.setHorizontalHeaderLabels(headers)
         table.setEditTriggers(QTableWidget.NoEditTriggers)
         table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -267,7 +269,7 @@ class AccountingPage(QWidget):
         self.mapping_account.currentIndexChanged.connect(
             self._update_configuration_controls
         )
-        self.tabs.addTab(page, "Accounts & Mappings")
+        self.tabs.addTab(page, "Accounts && Mappings")
 
     def _build_journals_tab(self):
         page = QWidget()
@@ -291,6 +293,9 @@ class AccountingPage(QWidget):
         self.journal_table = self._table(
             ["Journal", "Date", "Description", "Reference", "Source", "Debits", "Credits", "Status"]
         )
+        self.journal_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.journal_table.itemSelectionChanged.connect(self._update_journal_controls)
+        self._update_journal_controls()
         layout.addWidget(self.journal_table)
         self.tabs.addTab(page, "Journal Entries")
 
@@ -305,7 +310,8 @@ class AccountingPage(QWidget):
         actions.addStretch()
         layout.addLayout(actions)
         self.exception_table = self._table(
-            ["Source", "ID", "Event", "Reference", "Reason", "Status"]
+            ["Source", "ID", "Event", "Reference", "Reason", "Status"],
+            adaptive_columns=False,
         )
         exception_header = self.exception_table.horizontalHeader()
         for column in (0, 1, 2, 3, 5):
@@ -318,6 +324,9 @@ class AccountingPage(QWidget):
         exception_header.setMinimumSectionSize(80)
         exception_header.resizeSection(4, 420)
         self.exception_table.setWordWrap(True)
+        self.exception_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.exception_table.itemSelectionChanged.connect(self._update_review_controls)
+        self._update_review_controls()
         self.exception_table.verticalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents
         )
@@ -355,6 +364,9 @@ class AccountingPage(QWidget):
         self.period_table = self._table(
             ["Period", "Name", "Start", "End", "Status", "Closed", "Reopened"]
         )
+        self.period_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.period_table.itemSelectionChanged.connect(self._update_period_controls)
+        self._update_period_controls()
         layout.addWidget(self.period_table)
         self.tabs.addTab(page, "Periods")
 
@@ -365,9 +377,9 @@ class AccountingPage(QWidget):
         self.report_type = QComboBox()
         self.report_type.addItems(_REPORT_TYPES)
         self.report_account = QComboBox()
-        self.report_account.setMinimumWidth(180)
+        self.report_account.setMinimumWidth(135)
         self.report_party = QComboBox()
-        self.report_party.setMinimumWidth(180)
+        self.report_party.setMinimumWidth(135)
         self.start_date = QDateEdit()
         self.start_date.setCalendarPopup(True)
         self.start_date.setSpecialValueText("All dates")
@@ -387,17 +399,21 @@ class AccountingPage(QWidget):
         reconcile.clicked.connect(self._show_reconciliation)
         for control in (
             self.report_type, self.report_account, self.report_party,
-            self.start_date, self.end_date, preview, pdf, excel,
-            opening, reconcile,
+            self.start_date, self.end_date,
         ):
             controls.addWidget(control)
         layout.addLayout(controls)
+        actions = QHBoxLayout()
+        for button in (preview, pdf, excel, opening, reconcile):
+            actions.addWidget(button)
+        actions.addStretch()
+        layout.addLayout(actions)
         self.report_table = self._table(["Account / Section", "Details", "Debit / Amount", "Credit"])
         layout.addWidget(self.report_table)
         self.report_note = QLabel("Reports use posted journals only and are marked provisional when source events remain unposted.")
         self.report_note.setWordWrap(True)
         layout.addWidget(self.report_note)
-        self.tabs.addTab(page, "Reports & Reconciliation")
+        self.tabs.addTab(page, "Reports && Reconciliation")
 
     def _clear_protected_data(self, message: str) -> None:
         self.summary.setText(message)
@@ -409,6 +425,11 @@ class AccountingPage(QWidget):
             table.setRowCount(0)
         for control in (self.mapping_account, self.report_account, self.report_party):
             control.clear()
+        for index in reversed(range(self.mapping_key.count())):
+            if self.mapping_key.itemText(index).startswith("expense_category:"):
+                self.mapping_key.removeItem(index)
+        self.mapping_key.setCurrentIndex(-1)
+        self.mapping_key.clearEditText()
         self.fiscal_month.setValue(4)
         self.fiscal_day.setValue(1)
         self.report_note.setText(message)
@@ -445,6 +466,39 @@ class AccountingPage(QWidget):
         self.mapping_save_button.setEnabled(
             can_configure and self.mapping_account.currentData() is not None
         )
+
+    def _update_journal_controls(self):
+        permissions = getattr(self, "_accounting_permissions", set())
+        status = self._selected_status(self.journal_table, 7)
+        new, edit = self.journal_manage_buttons
+        new.setEnabled("accounting.manage" in permissions)
+        edit.setEnabled(status == "Draft" and "accounting.manage" in permissions)
+        self.journal_post_button.setEnabled(status == "Draft" and "accounting.post" in permissions)
+        self.journal_reverse_button.setEnabled(
+            status == "Posted" and "accounting.reverse" in permissions
+        )
+
+    @staticmethod
+    def _selected_status(table, column):
+        rows = table.selectionModel().selectedRows()
+        item = table.item(rows[0].row(), column) if rows else None
+        return item.text() if item is not None else None
+
+    def _update_review_controls(self):
+        permissions = getattr(self, "_accounting_permissions", set())
+        self.retry_exception_button.setEnabled(
+            "accounting.exceptions.manage" in permissions
+            and self._selected_status(self.exception_table, 5) == "Open"
+        )
+
+    def _update_period_controls(self):
+        permissions = getattr(self, "_accounting_permissions", set())
+        can_manage = "accounting.periods.manage" in permissions
+        status = self._selected_status(self.period_table, 4)
+        ensure, close, reopen = self.period_manage_buttons
+        ensure.setEnabled(can_manage)
+        close.setEnabled(can_manage and status == "Open")
+        reopen.setEnabled(can_manage and status == "Closed")
 
     def refresh_data(self, *_args):
         selected_tab = self.tabs.currentIndex()
@@ -523,22 +577,9 @@ class AccountingPage(QWidget):
             self._clear_protected_data(str(exc))
             return False
 
-        for button in self.journal_manage_buttons:
-            button.setEnabled("accounting.manage" in permissions)
-        self.journal_post_button.setEnabled("accounting.post" in permissions)
-        self.journal_reverse_button.setEnabled(
-            "accounting.reverse" in permissions
-        )
-        self.retry_exception_button.setEnabled(
-            "accounting.exceptions.manage" in permissions
-        )
         self.fiscal_configure_button.setEnabled(
             "accounting.configure" in permissions
         )
-        for button in self.period_manage_buttons:
-            button.setEnabled(
-                "accounting.periods.manage" in permissions
-            )
         self.summary.setText(
             f"Trial balance: debits {trial['total_debit']:.2f} / credits "
             f"{trial['total_credit']:.2f} (difference {trial['difference']:.2f})  |  "
@@ -634,11 +675,15 @@ class AccountingPage(QWidget):
                 cell.setData(Qt.UserRole, period.id)
                 self.period_table.setItem(row, column, cell)
         self._update_configuration_controls()
+        self._update_journal_controls()
+        self._update_review_controls()
+        self._update_period_controls()
         return self._preview_report()
 
     def _selected_id(self, table: QTableWidget) -> int | None:
-        row = table.currentRow()
-        return table.item(row, 0).data(Qt.UserRole) if row >= 0 else None
+        rows = table.selectionModel().selectedRows()
+        item = table.item(rows[0].row(), 0) if rows else None
+        return item.data(Qt.UserRole) if item is not None else None
 
     def _seed_accounts(self):
         try:
@@ -680,26 +725,34 @@ class AccountingPage(QWidget):
         account_id = self._selected_id(self.account_table)
         if account_id is None:
             return
-        with get_db() as db:
-            account = db.get(Account, account_id)
-            if account is None:
-                return
-            name, description = account.name, account.description or ""
+        try:
+            with get_db() as db:
+                fields = get_account_edit_fields(db, account_id, actor_context=_actor_context())
+        except AuthorizationError as exc:
+            self._clear_protected_data(str(exc))
+            return
+        if fields is None:
+            return
+        name, description = fields
         new_name, ok = QInputDialog.getText(self, "Edit account", "Account name:", text=name)
         if not ok:
             return
         new_description, ok = QInputDialog.getText(
-            self, "Edit account", "Description:", text=description,
+            self, "Edit account", "Description:", text=description or "",
         )
         if not ok:
             return
         try:
             with get_db() as db:
+                actor_context = _actor_context()
+                require_permission(actor_context, "accounting.view", db_session=db)
                 update_account(
-                    db, account_id, actor_context=_actor_context(),
+                    db, account_id, actor_context=actor_context,
                     name=new_name, description=new_description,
                 )
             self.load_data()
+        except AuthorizationError as exc:
+            self._clear_protected_data(str(exc))
         except Exception as exc:
             QMessageBox.warning(self, "Could not edit account", str(exc))
 

@@ -1,11 +1,11 @@
 from datetime import date
 
-from PySide6.QtWidgets import QGridLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QGridLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from database.connection import get_db
 from services.expense_service import calculate_dashboard_expense_summary
 from services.employee_service import get_employee_summary
-from services.security_service import AuthorizationError, current_actor_context
+from services.security_service import AuthorizationError, actor_has_permission, current_actor_context
 from utils.validators import format_currency
 
 
@@ -31,6 +31,9 @@ class DashboardPage(QWidget):
         layout.addLayout(header)
         self.values: dict[str, QLabel] = {}
         cards = QGridLayout()
+        cards.setSpacing(12)
+        for column in range(3):
+            cards.setColumnStretch(column, 1)
         for index, (key, caption) in enumerate((
             ("total_expenses", "Current-month posted expenses"),
             ("total_payments", "Current-month expense payments"),
@@ -38,17 +41,20 @@ class DashboardPage(QWidget):
             ("active_employees", "Active employees"),
             ("employees_on_leave", "Employees on leave"),
         )):
-            card = QWidget()
+            card = QFrame()
+            card.setObjectName("balanceCard")
             box = QVBoxLayout(card)
+            box.setContentsMargins(15, 12, 15, 12)
             label = QLabel(caption)
-            label.setObjectName("muted")
+            label.setObjectName("metricTitle")
+            label.setWordWrap(True)
             value = QLabel("₹ 0.00" if key in {
                 "total_expenses", "total_payments", "outstanding"
             } else "0")
             value.setObjectName("metricBigValue")
             box.addWidget(label)
             box.addWidget(value)
-            cards.addWidget(card, 0, index)
+            cards.addWidget(card, index // 3, index % 3)
             self.values[key] = value
         layout.addLayout(cards)
         self.expense_access_warning = QLabel()
@@ -70,6 +76,10 @@ class DashboardPage(QWidget):
         actor_context = current_actor_context()
         try:
             with get_db() as db:
+                if not actor_has_permission(actor_context, "expenses.view", db_session=db):
+                    raise AuthorizationError(
+                        "Sign in is required." if actor_context is None else "Expense view permission is required."
+                    )
                 summary = calculate_dashboard_expense_summary(
                     db, actor_context=actor_context,
                     start_date=month_start, end_date=today,
@@ -81,6 +91,10 @@ class DashboardPage(QWidget):
             )
         try:
             with get_db() as db:
+                if not actor_has_permission(actor_context, "employees.view", db_session=db):
+                    raise AuthorizationError(
+                        "Sign in is required." if actor_context is None else "Employee view permission is required."
+                    )
                 employee_summary = get_employee_summary(
                     db, actor_context=actor_context
                 )

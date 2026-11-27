@@ -41,6 +41,47 @@ PAYMENT_METHODS = [
 ]
 
 
+def get_purchase_supplier_details(
+    session: Session, supplier_id: int, *, actor_context: ActorContext
+) -> dict[str, str | None] | None:
+    """Read only the contact and address fields used by the purchase form."""
+    require_permission(actor_context, "purchases.post", db_session=session)
+    require_permission(actor_context, "suppliers.view", db_session=session)
+    row = session.execute(
+        select(
+            Supplier.contact_person, Supplier.phone, Supplier.gstin,
+            Supplier.address, Supplier.city, Supplier.state, Supplier.pin_code,
+        ).where(Supplier.id == supplier_id, Supplier.is_active.is_(True))
+    ).mappings().one_or_none()
+    return dict(row) if row is not None else None
+
+
+def list_supplier_purchase_history(
+    session: Session, supplier_id: int, *, actor_context: ActorContext,
+) -> list[dict]:
+    require_permission(actor_context, "purchases.view", db_session=session)
+    rows = session.execute(
+        select(
+            Purchase.id, Purchase.purchase_code.label("code"), Purchase.purchase_date.label("date"),
+            Purchase.total_amount, Purchase.amount_paid, Purchase.balance_amount,
+            Purchase.payment_status.label("status"),
+        ).where(Purchase.supplier_id == supplier_id)
+        .order_by(Purchase.purchase_date.desc(), Purchase.id.desc())
+    ).mappings().all()
+    items = {}
+    for purchase_id, quantity, category in session.execute(
+        select(PurchaseItem.purchase_id, PurchaseItem.quantity, PurchaseItem.appliance_category)
+        .join(Purchase, Purchase.id == PurchaseItem.purchase_id)
+        .where(Purchase.supplier_id == supplier_id)
+        .order_by(PurchaseItem.id)
+    ):
+        items.setdefault(purchase_id, []).append(f"{quantity}x {category}")
+    return [
+        {**row, "items_summary": ", ".join(items.get(row["id"], [])), "new_payments": None}
+        for row in rows
+    ]
+
+
 def generate_next_purchase_code(
     session: Session, *, actor_context: ActorContext
 ) -> str:

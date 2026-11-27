@@ -50,7 +50,8 @@ def test_case_insensitive_login_preserves_existing_user_and_permissions():
     assert stored_hash.startswith("$argon2id$")
     assert PASSWORD_HASHER.verify(stored_hash, PASSWORD)
 
-    logout()
+    if prior := current_actor_context():
+        logout(actor_context=prior)
     with get_db() as session:
         actor = authenticate(session, "RAM123", PASSWORD)
         assert actor.user_id == user_id
@@ -76,7 +77,8 @@ def test_inactive_user_cannot_authenticate():
         )
         session.get(User, user.id).is_active = False
 
-    logout()
+    if prior := current_actor_context():
+        logout(actor_context=prior)
     with get_db() as session:
         with pytest.raises(AuthenticationError, match="Invalid username or password"):
             authenticate(session, "INACTIVE-ADMIN", PASSWORD)
@@ -108,7 +110,8 @@ def test_ambiguous_case_insensitive_usernames_are_rejected():
             )
         )
 
-    logout()
+    if prior := current_actor_context():
+        logout(actor_context=prior)
     with get_db() as session:
         with pytest.raises(AuthenticationError, match="Invalid username or password"):
             authenticate(session, "ram123", PASSWORD)

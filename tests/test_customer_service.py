@@ -256,8 +256,8 @@ def test_customer_reports_export_pdf_and_excel(db_session, tmp_path):
 
 
 def test_verified_backup_preserves_pre_migration_database_contents(tmp_path):
-    source_path = tmp_path / "existing.db"
-    backup_dir = tmp_path / "backups"
+    source_path = tmp_path / "existing # legacy.db"
+    backup_dir = tmp_path / "backups # verified"
     connection = sqlite3.connect(source_path)
     connection.execute("CREATE TABLE business_data (id INTEGER PRIMARY KEY, label TEXT)")
     connection.execute("INSERT INTO business_data (label) VALUES ('preserve me')")
@@ -268,8 +268,8 @@ def test_verified_backup_preserves_pre_migration_database_contents(tmp_path):
     second_backup_path = create_verified_sqlite_backup(source_path, backup_dir)
     assert second_backup_path != backup_path
     assert backup_path.read_bytes()
-    original = sqlite3.connect(f"file:{source_path.as_posix()}?mode=ro", uri=True)
-    backup = sqlite3.connect(f"file:{backup_path.as_posix()}?mode=ro", uri=True)
+    original = sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True)
+    backup = sqlite3.connect(backup_path.as_uri() + "?mode=ro", uri=True)
     try:
         assert backup.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert backup.execute("SELECT label FROM business_data").fetchone()[0] == "preserve me"

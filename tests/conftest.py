@@ -3,13 +3,15 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 import database.connection as database_connection
+from database.models import ApplicationSetting
 
 
 @pytest.fixture(autouse=True)
 def isolate_application_database(tmp_path, monkeypatch):
     """Keep UI integration tests and application DB access out of factory.db."""
+    test_path = tmp_path / "factory-test.db"
     test_engine = create_engine(
-        f"sqlite:///{(tmp_path / 'factory-test.db').as_posix()}",
+        f"sqlite:///{test_path.as_posix()}",
         connect_args={"check_same_thread": False},
     )
 
@@ -20,13 +22,19 @@ def isolate_application_database(tmp_path, monkeypatch):
         cursor.close()
 
     monkeypatch.setattr(database_connection, "engine", test_engine)
+    monkeypatch.setattr(database_connection, "DB_PATH", test_path)
     monkeypatch.setattr(
         database_connection,
         "SessionLocal",
         sessionmaker(bind=test_engine, autoflush=False, expire_on_commit=False),
     )
-    database_connection.initialize_database()
     try:
+        database_connection.initialize_database()
+        with database_connection.get_db() as session:
+            session.add_all([
+                ApplicationSetting(key="backup_directory", value=str(tmp_path / "backups")),
+                ApplicationSetting(key="document_storage_path", value=str(tmp_path / "documents")),
+            ])
         yield
     finally:
         # Dispose before pytest removes tmp_path so SQLite has no live handles

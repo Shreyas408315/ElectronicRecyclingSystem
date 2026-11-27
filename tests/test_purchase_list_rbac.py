@@ -215,6 +215,7 @@ def test_list_requires_trusted_actor_and_authorizes_before_purchase_query(
             event.remove(session.get_bind(), "before_cursor_execute", record_sql)
 
         assert purchase_selects == []
+        session.commit()
         assert session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == clerk.id,
@@ -260,6 +261,7 @@ def test_list_rejects_expired_logged_out_inactive_and_revoked_actors(authenticat
         session.commit()
         with pytest.raises(AuthorizationError):
             list_purchases(session, actor_context=revoked_actor)
+        session.commit()
         assert session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == revoked.id,

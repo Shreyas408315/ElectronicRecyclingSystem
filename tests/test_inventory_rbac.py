@@ -333,6 +333,7 @@ def test_denied_inventory_calls_are_audited_before_business_reads_and_mutations(
     assert session.get(InventoryItem, ctx["item"].id).part_name == "RBAC Copper Coil"
     assert session.scalar(select(StockMovement.id)) is None
     assert not (tmp_path / "denied-inventory.pdf").exists()
+    session.commit()
     assert session.query(UserAuditEvent).filter_by(
         user_id=denied_actor.user_id,
         action="authorization_denied",
@@ -404,6 +405,7 @@ def test_inventory_actor_context_rejects_revoked_and_cross_database_contexts(
     session.commit()
     with pytest.raises(AuthorizationError):
         get_inventory_item(session, ctx["item"].id, actor_context=operator)
+    session.commit()
     assert session.query(UserAuditEvent).filter_by(
         user_id=operator.user_id, action="authorization_denied"
     ).count() == 1

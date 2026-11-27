@@ -153,8 +153,10 @@ def test_supplier_detail_edit_handles_expired_authentication(
     dialog._edit_supplier()
 
     assert warnings
-    assert warnings[0][0] == "Authentication Required"
-    assert "supplier-view permission" in warnings[0][1]
+    assert warnings[0][0] == "Permission denied"
+    assert "Sign in is required" in warnings[0][1]
+    assert dialog.supplier_data is None
+    assert not dialog.btn_edit.isEnabled()
     dialog.close()
 
 
@@ -272,7 +274,7 @@ def test_main_window_navigation_and_brand(
     window.settings_page.load_data()
     assert window.settings_page.tabs.count() == 4
     assert window.settings_page.tabs.tabText(2) == "Documents"
-    assert window.settings_page.tabs.tabText(3) == "Backup & Restore"
+    assert window.settings_page.tabs.tabText(3) == "Backup && Restore"
 
     window.close()
 
@@ -302,6 +304,6 @@ def test_supplier_detail_dialog_outstanding_balance(qapp, authenticated_supplier
     # Check purchase history tab exists and has placeholder notice
     assert dialog.tabs.count() == 3
     assert "Purchase History" in dialog.tabs.tabText(1)
-    assert "Payments & Statement" in dialog.tabs.tabText(2)
+    assert dialog.tabs.tabText(2) == "Payments && Statement"
 
     dialog.close()

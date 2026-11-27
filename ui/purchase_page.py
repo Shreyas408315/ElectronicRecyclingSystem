@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QHeaderView, QFrame, QMessageBox, QMenu,
     QFileDialog
 )
+from ui.widgets import DataGrid
 from database.connection import get_db
 from services.purchase_service import (
     APPLIANCE_CATEGORIES,
@@ -15,7 +16,9 @@ from services.purchase_service import (
     get_purchase_metrics,
     get_purchase_by_id,
 )
-from services.security_service import AuthorizationError, current_actor_context
+from services.security_service import (
+    AuthorizationError, actor_has_permission, current_actor_context, require_permission,
+)
 from services.pdf_receipt_service import generate_purchase_receipt_pdf
 from ui.purchase_form_dialog import PurchaseFormDialog
 from ui.purchase_detail_dialog import PurchaseDetailDialog
@@ -195,7 +198,7 @@ class PurchasePage(QWidget):
         main_layout.addLayout(toolbar)
 
         # 5. Purchases Data Table
-        self.table = QTableWidget()
+        self.table = DataGrid()
         self.table.setColumnCount(9)
         self.table.setHorizontalHeaderLabels([
             "Purchase ID",
@@ -279,6 +282,10 @@ class PurchasePage(QWidget):
         actor_context = current_actor_context()
         try:
             with get_db() as db:
+                self.btn_new_purchase.setEnabled(
+                    actor_has_permission(actor_context, "purchases.post", db_session=db)
+                    and actor_has_permission(actor_context, "suppliers.view", db_session=db)
+                )
                 purchases = list_purchases(
                     db,
                     search=search_query,
@@ -295,6 +302,7 @@ class PurchasePage(QWidget):
         except AuthorizationError:
             self.table.setRowCount(0)
             self.selected_purchase_id = None
+            self.btn_new_purchase.setEnabled(False)
             self.btn_view_details.setEnabled(False)
             self.btn_print_receipt.setEnabled(False)
             for card in (
@@ -407,6 +415,16 @@ class PurchasePage(QWidget):
         self.btn_print_receipt.setEnabled(False)
 
     def _open_new_purchase_dialog(self):
+        actor = current_actor_context()
+        try:
+            with get_db() as db:
+                require_permission(actor, "purchases.post", db_session=db)
+                require_permission(actor, "suppliers.view", db_session=db)
+        except AuthorizationError as error:
+            self.btn_new_purchase.setEnabled(False)
+            self.load_purchases()
+            QMessageBox.warning(self, "Permission denied", str(error))
+            return
         dialog = PurchaseFormDialog(self)
         dialog.purchase_saved.connect(self._on_purchase_saved)
         dialog.exec()

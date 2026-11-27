@@ -1,5 +1,6 @@
 from datetime import date
 from decimal import Decimal
+from html import escape
 from PySide6.QtCore import Qt, Signal, QDate
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -7,6 +8,7 @@ from PySide6.QtWidgets import (
     QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
     QGroupBox, QScrollArea, QWidget, QMessageBox, QFrame, QGridLayout
 )
+from ui.widgets import BoundedDialog, DataGrid
 from database.connection import get_db
 from database.models import Supplier
 from services.purchase_service import (
@@ -14,6 +16,7 @@ from services.purchase_service import (
     PAYMENT_METHODS,
     PurchaseValidationError,
     generate_next_purchase_code,
+    get_purchase_supplier_details,
     create_purchase,
     calculate_line_total,
 )
@@ -26,7 +29,7 @@ from services.security_service import (
 from utils.validators import to_decimal, format_currency
 
 
-class PurchaseFormDialog(QDialog):
+class PurchaseFormDialog(BoundedDialog):
     """Dialog for entering a new purchase order with multiple appliance line items and additional charges."""
     purchase_saved = Signal(int)
 
@@ -183,7 +186,7 @@ class PurchaseFormDialog(QDialog):
         items_layout.addWidget(item_entry_frame)
 
         # Table of added items
-        self.table_items = QTableWidget(0, 8)
+        self.table_items = DataGrid(0, 8)
         self.table_items.setHorizontalHeaderLabels([
             "Category", "Brand", "Model", "Qty", "Unit", "Weight (kg)", "Rate (₹)", "Line Total (₹)"
         ])
@@ -357,10 +360,7 @@ class PurchaseFormDialog(QDialog):
                     actor_context, "purchases.post", db_session=db
                 )
             except AuthorizationError:
-                self.txt_code.clear()
-                self.combo_supplier.clear()
-                self.btn_save.setEnabled(False)
-                self._show_error(
+                self._clear_supplier_access(
                     "Sign in with purchase-post permission to record purchases."
                 )
                 return
@@ -374,10 +374,7 @@ class PurchaseFormDialog(QDialog):
                     actor_context=actor_context,
                 )
             except AuthorizationError:
-                self.active_suppliers = []
-                self.txt_code.clear()
-                self.btn_save.setEnabled(False)
-                self._show_error(
+                self._clear_supplier_access(
                     "Supplier-view permission is required to select a supplier."
                 )
                 return
@@ -388,23 +385,41 @@ class PurchaseFormDialog(QDialog):
             self.combo_supplier.addItem("— Select Active Supplier —", None)
             for s in self.active_suppliers:
                 self.combo_supplier.addItem(f"{s.business_name} ({s.supplier_code})", s.id)
+            self.btn_save.setEnabled(True)
 
     def _on_supplier_selected(self):
         sup_id = self.combo_supplier.currentData()
+        self.lbl_supplier_details.setText("Select an active supplier to view contact and address details.")
         if not sup_id:
-            self.lbl_supplier_details.setText("Select an active supplier to view contact and address details.")
             return
 
-        with get_db() as db:
-            s = db.get(Supplier, sup_id)
-            if s:
-                details = (
-                    f"<b>Contact Person:</b> {s.contact_person or '—'}  |  "
-                    f"<b>Phone:</b> {s.phone or '—'}  |  "
-                    f"<b>GSTIN:</b> {s.gstin or '—'}<br/>"
-                    f"<b>Address:</b> {s.address or '—'}, {s.city or ''} {s.state or ''} {s.pin_code or ''}"
+        try:
+            with get_db() as db:
+                details = get_purchase_supplier_details(
+                    db, sup_id, actor_context=current_actor_context()
                 )
-                self.lbl_supplier_details.setText(details)
+        except AuthorizationError:
+            self._clear_supplier_access()
+            return
+        if details is not None:
+            value = {key: escape(text or "") for key, text in details.items()}
+            self.lbl_supplier_details.setText(
+                f"<b>Contact Person:</b> {value['contact_person'] or '—'}  |  "
+                f"<b>Phone:</b> {value['phone'] or '—'}  |  "
+                f"<b>GSTIN:</b> {value['gstin'] or '—'}<br/>"
+                f"<b>Address:</b> {value['address'] or '—'}, "
+                f"{value['city']} {value['state']} {value['pin_code']}"
+            )
+
+    def _clear_supplier_access(
+        self, message="Sign in with purchase-post and supplier-view permissions to record purchases."
+    ):
+        self.active_suppliers = []
+        self.combo_supplier.clear()
+        self.lbl_supplier_details.clear()
+        self.txt_code.clear()
+        self.btn_save.setEnabled(False)
+        self._show_error(message)
 
     def _add_line_item(self):
         category = self.combo_item_category.currentText()
@@ -560,9 +575,7 @@ class PurchaseFormDialog(QDialog):
             self.accept()
 
         except AuthorizationError:
-            self._show_error(
-                "Sign in with purchase-post and supplier-view permissions to record purchases."
-            )
+            self._clear_supplier_access()
         except PurchaseValidationError as e:
             self._show_error(str(e))
         except Exception as e:

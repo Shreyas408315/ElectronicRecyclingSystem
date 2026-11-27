@@ -823,6 +823,8 @@ def get_sales_invoice_summary(
         actor_context,
         "invoices.view",
     )
+    if session is not None:
+        require_permission(actor_context, "receipts.view", db_session=business_session)
     invoice = _get_invoice(business_session, invoice.id)
     if invoice is None:
         raise SalesInvoiceNotFoundError(
@@ -830,7 +832,6 @@ def get_sales_invoice_summary(
         )
     payment = None
     if session is not None:
-        require_permission(actor_context, "receipts.view", db_session=session)
         from services.customer_receipt_service import calculate_invoice_balance
         payment = calculate_invoice_balance(
             session, invoice.id, actor_context=actor_context
@@ -858,11 +859,10 @@ def get_sales_invoice_summary(
     }
 
 
-def get_sales_invoice_metrics(
+def get_sales_invoice_register_metrics(
     session: Session, *, actor_context: ActorContext
 ) -> dict:
     _require_invoice_permission(session, actor_context, "invoices.view")
-    require_permission(actor_context, "receipts.view", db_session=session)
     counts = {
         status: session.scalar(select(func.count(SalesInvoice.id)).where(SalesInvoice.status == status)) or 0
         for status in INVOICE_STATUSES
@@ -871,6 +871,22 @@ def get_sales_invoice_metrics(
         select(func.coalesce(func.sum(SalesInvoice.grand_total), ZERO))
         .where(SalesInvoice.status.in_(INVOICED_STATUSES))
     )
+    return {
+        "total_invoices": sum(counts.values()),
+        "draft_invoices": counts["Draft"],
+        "issued_invoices": counts["Issued"],
+        "cancelled_invoices": counts["Cancelled"],
+        "voided_invoices": counts["Void"],
+        "invoiced_total": _money(issued_total or ZERO, "Invoiced total"),
+    }
+
+
+def get_sales_invoice_metrics(
+    session: Session, *, actor_context: ActorContext
+) -> dict:
+    _require_invoice_permission(session, actor_context, "invoices.view")
+    require_permission(actor_context, "receipts.view", db_session=session)
+    totals = get_sales_invoice_register_metrics(session, actor_context=actor_context)
     from services.customer_receipt_service import calculate_invoice_balance
     receivable_invoices = session.scalars(
         select(SalesInvoice).where(SalesInvoice.status.in_(INVOICED_STATUSES))
@@ -882,12 +898,7 @@ def get_sales_invoice_metrics(
         ZERO,
     )
     return {
-        "total_invoices": sum(counts.values()),
-        "draft_invoices": counts["Draft"],
-        "issued_invoices": counts["Issued"],
-        "cancelled_invoices": counts["Cancelled"],
-        "voided_invoices": counts["Void"],
-        "invoiced_total": _money(issued_total or ZERO, "Invoiced total"),
+        **totals,
         "payment_status": "Derived from posted customer receipt allocations",
         "outstanding_receivables": _money(outstanding_receivables, "Outstanding receivables"),
     }

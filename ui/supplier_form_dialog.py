@@ -4,6 +4,7 @@ from PySide6.QtWidgets import (
     QTextEdit, QDoubleSpinBox, QCheckBox, QPushButton,
     QGridLayout, QGroupBox, QScrollArea, QWidget, QMessageBox, QFrame
 )
+from ui.widgets import BoundedDialog
 from database.connection import get_db
 from database.models import Supplier
 from services.supplier_service import (
@@ -12,10 +13,10 @@ from services.supplier_service import (
     create_supplier,
     update_supplier,
 )
-from services.security_service import AuthorizationError, current_actor_context
+from services.security_service import AuthorizationError, current_actor_context, require_permission
 
 
-class SupplierFormDialog(QDialog):
+class SupplierFormDialog(BoundedDialog):
     """Dialog for creating and editing supplier records."""
     supplier_saved = Signal(int)  # Emits the supplier id when saved
 
@@ -291,12 +292,14 @@ class SupplierFormDialog(QDialog):
 
         try:
             with get_db() as db:
+                actor = current_actor_context()
                 if self.is_edit_mode:
+                    require_permission(actor, "suppliers.view", db_session=db)
                     saved_sup = update_supplier(
                         db,
                         self.supplier.id,
                         payload,
-                        actor_context=current_actor_context(),
+                        actor_context=actor,
                     )
                     sup_id = saved_sup.id
                     QMessageBox.information(
@@ -306,7 +309,7 @@ class SupplierFormDialog(QDialog):
                     )
                 else:
                     saved_sup = create_supplier(
-                        db, payload, actor_context=current_actor_context()
+                        db, payload, actor_context=actor
                     )
                     sup_id = saved_sup.id
                     QMessageBox.information(
@@ -319,6 +322,12 @@ class SupplierFormDialog(QDialog):
             self.accept()
 
         except AuthorizationError:
+            for field in self.findChildren(QLineEdit):
+                field.clear()
+            self.txt_remarks.clear()
+            self.spin_opening_balance.setValue(0)
+            self.chk_active.setChecked(False)
+            self.btn_save.setEnabled(False)
             self._show_error("Sign in with supplier-management permission to save supplier changes.")
         except SupplierValidationError as e:
             self._show_error(str(e))

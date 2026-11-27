@@ -17,9 +17,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from ui.widgets import DataGrid
 
 from database.connection import get_db
-from services.security_service import AuthorizationError, current_actor_context, require_permission
+from services.security_service import AuthorizationError, actor_has_permission, current_actor_context
 from services.customer_report_service import (
     generate_customer_excel_report,
     generate_customer_pdf_report,
@@ -162,7 +163,7 @@ class CustomerPage(QWidget):
             toolbar.addWidget(button)
         layout.addLayout(toolbar)
 
-        self.table = QTableWidget(0, 10)
+        self.table = DataGrid(0, 10)
         self.table.setHorizontalHeaderLabels([
             "Customer ID", "Customer Name", "Type", "Contact Person", "Phone",
             "City", "GSTIN", "Opening Balance", "Sales Receivable", "Status",
@@ -219,12 +220,8 @@ class CustomerPage(QWidget):
             return
         self.lbl_access_error.clear()
         self.btn_export.setEnabled(True)
-        try:
-            with get_db() as db:
-                require_permission(actor_context, "customers.manage", db_session=db)
-            can_manage = True
-        except AuthorizationError:
-            can_manage = False
+        with get_db() as db:
+            can_manage = actor_has_permission(actor_context, "customers.manage", db_session=db)
         self.btn_add.setEnabled(can_manage)
         if not can_manage:
             self.lbl_access_error.setText(
@@ -270,12 +267,8 @@ class CustomerPage(QWidget):
         actor_context = current_actor_context()
         can_manage = False
         if self.selected_customer_id is not None and actor_context is not None:
-            try:
-                with get_db() as db:
-                    require_permission(actor_context, "customers.manage", db_session=db)
-                can_manage = True
-            except AuthorizationError:
-                pass
+            with get_db() as db:
+                can_manage = actor_has_permission(actor_context, "customers.manage", db_session=db)
         self.btn_details.setEnabled(self.selected_customer_id is not None)
         self.btn_edit.setEnabled(self.selected_customer_id is not None and can_manage)
         self.btn_toggle.setEnabled(self.selected_customer_id is not None and can_manage)

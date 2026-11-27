@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from ui.widgets import BoundedDialog, DataGrid
 from database.connection import get_db
 from database.models import Employee, ManagedDocument
 from services.document_service import (
@@ -89,7 +90,7 @@ def _set_combo_data(combo: QComboBox, value):
         combo.setCurrentIndex(index)
 
 
-class EmployeeFormDialog(QDialog):
+class EmployeeFormDialog(BoundedDialog):
     def __init__(
         self,
         parent=None,
@@ -198,10 +199,12 @@ class EmployeeFormDialog(QDialog):
         photo_button = QPushButton("Choose profile photograph")
         photo_button.clicked.connect(self._choose_photo)
         photo_layout.addWidget(photo_button)
-        photo_layout.addWidget(QLabel(
+        storage_note = QLabel(
             "The photograph is saved through managed document storage. "
             "Before storing real employee documents, configure Windows storage permissions and full-disk encryption."
-        ))
+        )
+        storage_note.setWordWrap(True)
+        photo_layout.addWidget(storage_note)
         photo_layout.addStretch()
         self.tabs.addTab(photo_tab, "Photograph")
         if not can_view_private:
@@ -424,7 +427,7 @@ class EmployeeFormDialog(QDialog):
             self.save_button.setEnabled(True)
 
 
-class DepartmentDesignationDialog(QDialog):
+class DepartmentDesignationDialog(BoundedDialog):
     def __init__(self, parent=None, *, actor_context: ActorContext):
         super().__init__(parent)
         self.actor_context = actor_context
@@ -455,7 +458,7 @@ class DepartmentDesignationDialog(QDialog):
 
     @staticmethod
     def _make_table(headers, _unused):
-        table = QTableWidget(0, len(headers))
+        table = DataGrid(0, len(headers))
         table.setHorizontalHeaderLabels(headers)
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -601,7 +604,7 @@ class DepartmentDesignationDialog(QDialog):
             QMessageBox.warning(self, "Could not update designation", str(exc))
 
 
-class EmployeeDetailDialog(QDialog):
+class EmployeeDetailDialog(BoundedDialog):
     def __init__(
         self,
         parent=None,
@@ -630,7 +633,7 @@ class EmployeeDetailDialog(QDialog):
         self.photo.setFixedSize(140, 140)
         self.photo.setScaledContents(True)
         self.tabs.addTab(self.overview, "Overview")
-        self.history_table = QTableWidget(0, 7)
+        self.history_table = DataGrid(0, 7)
         self.history_table.setHorizontalHeaderLabels([
             "Date", "Event", "Previous status", "New status",
             "Previous department", "Department", "Details",
@@ -658,7 +661,7 @@ class EmployeeDetailDialog(QDialog):
         archive_button.setVisible(can_manage)
         actions.addStretch()
         document_layout.addLayout(actions)
-        self.document_table = QTableWidget(0, 5)
+        self.document_table = DataGrid(0, 5)
         self.document_table.setHorizontalHeaderLabels([
             "Document ID", "Category", "File name", "Upload date", "Description",
         ])
@@ -1092,7 +1095,7 @@ class EmployeePage(QWidget):
         self.view_button.setVisible(False)
         root.addLayout(actions)
 
-        self.table = QTableWidget(0, 8)
+        self.table = DataGrid(0, 8)
         self.table.setHorizontalHeaderLabels([
             "Employee ID", "Employee name", "Designation", "Department",
             "Employment type", "Phone", "Date joined", "Status",

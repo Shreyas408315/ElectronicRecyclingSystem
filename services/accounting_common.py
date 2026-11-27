@@ -74,7 +74,20 @@ def _get_fiscal_setting(session: Session, key: str, default: str) -> str:
     return setting.value if setting is not None else default
 
 
-def _get_open_period(session: Session, target_date: date) -> AccountingPeriod:
+def _find_accounting_period(session: Session, target_date: date) -> AccountingPeriod | None:
+    return session.scalar(
+        select(AccountingPeriod)
+        .where(
+            AccountingPeriod.start_date <= target_date,
+            AccountingPeriod.end_date >= target_date,
+        )
+        .order_by(AccountingPeriod.start_date.desc(), AccountingPeriod.id.desc())
+        .limit(1)
+    )
+
+
+def _ensure_open_period(session: Session, target_date: date) -> AccountingPeriod:
+    """Provision periods as part of an already authorized accounting write."""
     from services.account_service import _ensure_accounting_period
 
     period = _ensure_accounting_period(session, target_date)

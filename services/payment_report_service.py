@@ -34,7 +34,7 @@ from services.customer_receipt_service import (
     get_customer_receipt_summary,
     list_customer_receipts,
 )
-from services.payment_common import PaymentValidationError, ZERO
+from services.payment_common import PaymentValidationError, ZERO, get_payment_allocation_labels
 from services.sales_invoice_report_service import amount_in_words
 from services.supplier_payment_service import (
     calculate_purchase_balance,
@@ -64,9 +64,12 @@ def _allocation_rows(
     session: Session, receipt: CustomerReceipt, *, actor_context: ActorContext
 ) -> list[list[str]]:
     rows = [["Allocation", "Date", "Amount", "Reference"]]
+    labels = get_payment_allocation_labels(
+        session, receipt.id, customer_side=True, actor_context=actor_context,
+    )
     for allocation in receipt.allocations:
         target = (
-            session.get(SalesInvoice, allocation.invoice_id).invoice_code
+            labels.get(allocation.id, "Invoice")
             if allocation.invoice_id
             else "Customer opening balance"
         )
@@ -88,9 +91,12 @@ def _payment_allocation_rows(
     session: Session, payment: SupplierPayment, *, actor_context: ActorContext
 ) -> list[list[str]]:
     rows = [["Allocation", "Date", "Amount", "Reference"]]
+    labels = get_payment_allocation_labels(
+        session, payment.id, customer_side=False, actor_context=actor_context,
+    )
     for allocation in payment.allocations:
         target = (
-            session.get(Purchase, allocation.purchase_id).purchase_code
+            labels.get(allocation.id, "Purchase")
             if allocation.purchase_id
             else "Supplier opening balance"
         )
@@ -179,9 +185,15 @@ def generate_customer_receipt_pdf(
     actor_context: ActorContext,
 ) -> str:
     require_permission(actor_context, "receipts.view", db_session=session)
+    factory = _factory_settings(session, actor_context=actor_context)
     receipt = session.scalar(
         select(CustomerReceipt)
-        .options(selectinload(CustomerReceipt.customer), selectinload(CustomerReceipt.allocations))
+        .options(
+            selectinload(CustomerReceipt.customer).load_only(
+                Customer.customer_name, Customer.customer_code, raiseload=True,
+            ),
+            selectinload(CustomerReceipt.allocations),
+        )
         .where(CustomerReceipt.id == receipt_id)
     )
     if receipt is None:
@@ -199,7 +211,7 @@ def generate_customer_receipt_pdf(
         reference=receipt.transaction_reference,
         status=receipt.status,
         notes=receipt.notes,
-        factory=_factory_settings(session, actor_context=actor_context),
+        factory=factory,
         allocation_rows=_allocation_rows(
             session, receipt, actor_context=actor_context
         ),
@@ -217,9 +229,15 @@ def generate_supplier_payment_voucher_pdf(
     require_permission(
         actor_context, "supplier_payments.view", db_session=session
     )
+    factory = _factory_settings(session, actor_context=actor_context)
     payment = session.scalar(
         select(SupplierPayment)
-        .options(selectinload(SupplierPayment.supplier), selectinload(SupplierPayment.allocations))
+        .options(
+            selectinload(SupplierPayment.supplier).load_only(
+                Supplier.business_name, Supplier.supplier_code, raiseload=True,
+            ),
+            selectinload(SupplierPayment.allocations),
+        )
         .where(SupplierPayment.id == payment_id)
     )
     if payment is None:
@@ -237,7 +255,7 @@ def generate_supplier_payment_voucher_pdf(
         reference=payment.transaction_reference,
         status=payment.status,
         notes=payment.notes,
-        factory=_factory_settings(session, actor_context=actor_context),
+        factory=factory,
         allocation_rows=_payment_allocation_rows(
             session, payment, actor_context=actor_context
         ),

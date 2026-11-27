@@ -81,6 +81,7 @@ def test_reactivate_supplier_denials_audit_and_reject_invalid_contexts(authentic
         with pytest.raises(AuthorizationError):
             reactivate_supplier(session, supplier_id, actor_context=clerk_context)
         assert session.get(Supplier, supplier_id).is_active is False
+        session.commit()
         assert session.query(UserAuditEvent).filter_by(
             user_id=clerk.id, action="authorization_denied", module="Security"
         ).count() == 1

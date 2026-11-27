@@ -249,6 +249,7 @@ def test_ledger_rejects_untrusted_or_unauthorized_actors_before_data_queries(
             )
 
         assert protected_selects == []
+        session.commit()
         assert session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == clerk.id,

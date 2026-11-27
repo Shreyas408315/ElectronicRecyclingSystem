@@ -150,6 +150,7 @@ def test_purchase_by_code_requires_actor_and_denies_before_purchase_read(
             event.remove(session.get_bind(), "before_cursor_execute", record_sql)
 
         assert not any(" from purchases " in statement for statement in statements)
+        session.commit()
         assert session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == user.id,

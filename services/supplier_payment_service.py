@@ -335,7 +335,12 @@ def get_supplier_payment_by_id(
     )
     return session.scalar(
         select(SupplierPayment)
-        .options(selectinload(SupplierPayment.allocations), selectinload(SupplierPayment.supplier))
+        .options(
+            selectinload(SupplierPayment.allocations),
+            selectinload(SupplierPayment.supplier).load_only(
+                Supplier.business_name, Supplier.supplier_code,
+            ),
+        )
         .where(SupplierPayment.id == payment_id)
     )
 
@@ -501,7 +506,10 @@ def list_supplier_payments(
         actor_context, "supplier_payments.view", db_session=session
     )
     stmt = select(SupplierPayment).options(
-        selectinload(SupplierPayment.supplier), selectinload(SupplierPayment.allocations)
+        selectinload(SupplierPayment.supplier).load_only(
+            Supplier.business_name, Supplier.supplier_code,
+        ),
+        selectinload(SupplierPayment.allocations),
     )
     if supplier_id is not None:
         stmt = stmt.where(SupplierPayment.supplier_id == supplier_id)

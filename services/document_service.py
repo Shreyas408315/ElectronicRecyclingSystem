@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from database.connection import ROOT
 from database import models
 from database.models import ApplicationSetting, ApplicationSettingHistory, ManagedDocument
-from services.security_service import ActorContext, require_permission
+from services.security_service import ActorContext, AuthorizationError, require_permission
 
 
 ALLOWED_EXTENSIONS = {
@@ -90,6 +90,10 @@ class DocumentValidationError(ValueError):
     pass
 
 
+class DocumentUnavailableError(AuthorizationError, DocumentValidationError):
+    """An ID is absent or its document is outside the actor's visibility."""
+
+
 @event.listens_for(Session, "after_commit")
 def _clear_pending_document_files(session: Session) -> None:
     session.info.pop("managed_document_pending_files", None)
@@ -124,6 +128,7 @@ def _require_related_permission(
     *,
     actor_context: ActorContext,
     manage: bool,
+    document_id: int | None = None,
 ) -> None:
     permissions = []
     for mapping in (RELATED_PERMISSIONS.get(entity_type), CATEGORY_PERMISSIONS.get(category)):
@@ -132,13 +137,59 @@ def _require_related_permission(
             if permission not in permissions:
                 permissions.append(permission)
     for permission in permissions:
-        require_permission(actor_context, permission, db_session=session)
-    if not manage and (
-        entity_type == "Employee" or category in PRIVATE_EMPLOYEE_CATEGORIES
-    ):
         require_permission(
-            actor_context, "employees.private.view", db_session=session
+            actor_context, permission, db_session=session,
+            source_type="ManagedDocument", source_id=document_id,
         )
+    if _is_private_employee_document(entity_type, category):
+        require_permission(
+            actor_context, "employees.private.view", db_session=session,
+            source_type="ManagedDocument", source_id=document_id,
+        )
+
+
+def _is_private_employee_document(entity_type: str, category: str) -> bool:
+    return entity_type == "Employee" or category in PRIVATE_EMPLOYEE_CATEGORIES
+
+
+def _authorized_document(
+    session: Session, document_id: int, *, actor_context: ActorContext,
+    manage: bool, new_category: str | None = None,
+) -> ManagedDocument:
+    unavailable = "Document not found or unavailable."
+    try:
+        require_permission(
+            actor_context, "documents.manage" if manage else "documents.view",
+            db_session=session, source_type="ManagedDocument", source_id=document_id,
+        )
+        scope = session.execute(
+            select(ManagedDocument.related_entity_type, ManagedDocument.category)
+            .where(ManagedDocument.id == document_id)
+        ).one_or_none()
+        if scope is None:
+            raise DocumentUnavailableError(unavailable)
+        entity_type, category = scope
+        _require_related_permission(
+            session, entity_type, category, actor_context=actor_context,
+            manage=manage, document_id=document_id,
+        )
+        if new_category is not None:
+            _require_related_permission(
+                session, entity_type, new_category, actor_context=actor_context,
+                manage=True, document_id=document_id,
+            )
+    except AuthorizationError:
+        raise DocumentUnavailableError(unavailable) from None
+    document = session.scalar(
+        select(ManagedDocument).where(
+            ManagedDocument.id == document_id,
+            ManagedDocument.related_entity_type == entity_type,
+            ManagedDocument.category == category,
+        )
+    )
+    if document is None:
+        raise DocumentUnavailableError(unavailable)
+    return document
 
 
 def _actor_permissions(session: Session, actor_context: ActorContext) -> set[str]:
@@ -306,27 +357,16 @@ def list_documents(
         statement = statement.where(ManagedDocument.related_entity_id == related_entity_id)
     if category:
         statement = statement.where(ManagedDocument.category == category)
-    documents = list(session.scalars(statement))
     permissions = _actor_permissions(session, actor_context)
-    visible = []
-    for document in documents:
-        related_permissions = []
-        for mapping in (
-            RELATED_PERMISSIONS.get(document.related_entity_type),
-            CATEGORY_PERMISSIONS.get(document.category),
-        ):
-            if mapping is not None and mapping[0] not in related_permissions:
-                related_permissions.append(mapping[0])
-        if (
-            all(code in permissions for code in related_permissions)
-            and (
-                document.related_entity_type != "Employee"
-                and document.category not in PRIVATE_EMPLOYEE_CATEGORIES
-                or "employees.private.view" in permissions
-            )
-        ):
-            visible.append(document)
-    return visible
+    blocked_entities = {kind for kind, grants in RELATED_PERMISSIONS.items() if grants[0] not in permissions}
+    blocked_categories = {kind for kind, grants in CATEGORY_PERMISSIONS.items() if grants[0] not in permissions}
+    if "employees.private.view" not in permissions:
+        blocked_entities.add("Employee")
+        blocked_categories.update(PRIVATE_EMPLOYEE_CATEGORIES)
+    return list(session.scalars(statement.where(
+        ManagedDocument.related_entity_type.not_in(blocked_entities),
+        ManagedDocument.category.not_in(blocked_categories),
+    )))
 
 
 def update_document_metadata(
@@ -338,30 +378,18 @@ def update_document_metadata(
     notes: str | None = None,
     actor_context: ActorContext,
 ) -> ManagedDocument:
-    require_permission(actor_context, "documents.manage", db_session=session)
-    document = session.get(ManagedDocument, document_id)
-    if document is None:
-        raise DocumentValidationError("Document not found.")
-    _require_related_permission(
-        session,
-        document.related_entity_type,
-        document.category,
-        actor_context=actor_context,
-        manage=True,
+    document = _authorized_document(
+        session, document_id, actor_context=actor_context, manage=True, new_category=category,
     )
-    if category is not None:
-        _require_related_permission(
-            session,
-            document.related_entity_type,
-            category,
-            actor_context=actor_context,
-            manage=True,
-        )
     if document.status != "Active":
         raise DocumentValidationError("Archived document metadata cannot be edited.")
     if category is not None:
         if category not in DOCUMENT_CATEGORIES:
             raise DocumentValidationError("Choose a supported document category.")
+        if _is_private_employee_document(
+            document.related_entity_type, document.category
+        ) and not _is_private_employee_document(document.related_entity_type, category):
+            raise DocumentValidationError("A private employee document must retain its private classification.")
         document.category = category
     if description is not None:
         document.description = description.strip() or None
@@ -374,16 +402,8 @@ def update_document_metadata(
 def get_document_content(
     session: Session, document_id: int, *, actor_context: ActorContext
 ) -> tuple[ManagedDocument, bytes]:
-    require_permission(actor_context, "documents.view", db_session=session)
-    document = session.get(ManagedDocument, document_id)
-    if document is None:
-        raise DocumentValidationError("Document not found.")
-    _require_related_permission(
-        session,
-        document.related_entity_type,
-        document.category,
-        actor_context=actor_context,
-        manage=False,
+    document = _authorized_document(
+        session, document_id, actor_context=actor_context, manage=False,
     )
     if document.status != "Active":
         raise DocumentValidationError("Archived documents cannot be opened.")
@@ -416,16 +436,8 @@ def archive_document(
     responsible_user: str | None = None,
     actor_context: ActorContext,
 ) -> ManagedDocument:
-    require_permission(actor_context, "documents.manage", db_session=session)
-    document = session.get(ManagedDocument, document_id)
-    if document is None:
-        raise DocumentValidationError("Document not found.")
-    _require_related_permission(
-        session,
-        document.related_entity_type,
-        document.category,
-        actor_context=actor_context,
-        manage=True,
+    document = _authorized_document(
+        session, document_id, actor_context=actor_context, manage=True,
     )
     if document.status != "Active":
         raise DocumentValidationError("Document is already archived.")

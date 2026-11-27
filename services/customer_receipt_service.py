@@ -485,7 +485,12 @@ def get_customer_receipt_by_id(
     require_permission(actor_context, "receipts.view", db_session=session)
     return session.scalar(
         select(CustomerReceipt)
-        .options(selectinload(CustomerReceipt.allocations), selectinload(CustomerReceipt.customer))
+        .options(
+            selectinload(CustomerReceipt.allocations),
+            selectinload(CustomerReceipt.customer).load_only(
+                Customer.customer_name, Customer.customer_code,
+            ),
+        )
         .where(CustomerReceipt.id == receipt_id)
     )
 
@@ -503,7 +508,10 @@ def list_customer_receipts(
 ) -> list[CustomerReceipt]:
     require_permission(actor_context, "receipts.view", db_session=session)
     stmt = select(CustomerReceipt).options(
-        selectinload(CustomerReceipt.customer), selectinload(CustomerReceipt.allocations)
+        selectinload(CustomerReceipt.customer).load_only(
+            Customer.customer_name, Customer.customer_code,
+        ),
+        selectinload(CustomerReceipt.allocations),
     )
     if customer_id is not None:
         stmt = stmt.where(CustomerReceipt.customer_id == customer_id)

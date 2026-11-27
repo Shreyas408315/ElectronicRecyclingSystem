@@ -210,6 +210,7 @@ def test_update_supplier_denials_are_audited_and_leave_related_financial_records
             update_supplier(
                 session, supplier_id, _payload(), actor_context=clerk_context
             )
+        session.commit()
         assert session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == clerk.id,
@@ -262,6 +263,7 @@ def test_update_supplier_rejects_expired_logged_out_inactive_and_revoked_actors(
                 _payload(),
                 actor_context=procurement_context,
             )
+        session.commit()
         assert session.scalar(
             select(UserAuditEvent.id).where(
                 UserAuditEvent.user_id == procurement.id,

@@ -1,13 +1,18 @@
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from database.models import (
     DismantlingEntry,
     InventoryItem,
     Purchase,
+    SalesOrder,
+    SalesOrderFulfilment,
+    SalesOrderFulfilmentItem,
+    SalesOrderItem,
+    SalesOrderReservation,
     StockMovement,
     Supplier,
 )
@@ -368,6 +373,8 @@ def record_sales_dispatch_movement(
     quantity: object,
     *,
     reference_id: int,
+    sales_order_id: int,
+    fulfilment_item_id: int,
     movement_date: datetime,
     reason: str,
     remarks: str,
@@ -380,6 +387,49 @@ def record_sales_dispatch_movement(
     reason = clean_string(reason) or ""
     if not reason:
         raise InventoryValidationError("A reason is required for every stock movement.")
+
+    origin = session.execute(
+        select(
+            SalesOrder.status,
+            SalesOrderItem.id,
+            SalesOrderItem.quantity_ordered,
+            SalesOrderItem.quantity_fulfilled,
+            SalesOrderFulfilmentItem.quantity,
+        )
+        .select_from(SalesOrderFulfilmentItem)
+        .join(SalesOrderFulfilment, SalesOrderFulfilment.id == SalesOrderFulfilmentItem.fulfilment_id)
+        .join(SalesOrder, SalesOrder.id == SalesOrderFulfilment.sales_order_id)
+        .join(SalesOrderItem, SalesOrderItem.id == SalesOrderFulfilmentItem.sales_order_item_id)
+        .where(
+            SalesOrderFulfilment.id == reference_id,
+            SalesOrder.id == sales_order_id,
+            SalesOrderItem.sales_order_id == sales_order_id,
+            SalesOrderFulfilmentItem.id == fulfilment_item_id,
+            SalesOrderFulfilmentItem.inventory_item_id == inventory_item_id,
+            SalesOrderItem.inventory_item_id == inventory_item_id,
+        )
+    ).one_or_none()
+    if origin is None:
+        raise InventoryValidationError("Dispatch does not match a fulfilment line on this sales order.")
+    status, order_item_id, ordered, fulfilled, fulfilment_quantity = origin
+    if status not in {"Confirmed", "Partially Fulfilled"}:
+        raise InventoryValidationError("The sales order is not eligible for dispatch.")
+    if qty != fulfilment_quantity or qty > ordered - fulfilled:
+        raise InventoryValidationError("Dispatch quantity does not match the eligible fulfilment quantity.")
+
+    reserved = session.scalar(
+        select(func.coalesce(func.sum(case(
+            (SalesOrderReservation.event_type == "RESERVE", SalesOrderReservation.quantity),
+            else_=-SalesOrderReservation.quantity,
+        )), ZERO))
+        .where(
+            SalesOrderReservation.sales_order_id == sales_order_id,
+            SalesOrderReservation.sales_order_item_id == order_item_id,
+            SalesOrderReservation.inventory_item_id == inventory_item_id,
+        )
+    )
+    if qty > reserved:
+        raise InventoryValidationError("Dispatch exceeds stock reserved for this sales order line.")
 
     item = session.get(InventoryItem, inventory_item_id)
     if not item or not item.is_active:

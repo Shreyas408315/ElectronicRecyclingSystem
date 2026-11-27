@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
+import database.connection as database_connection
 from database.connection import Base
 from database.connection import get_db
 from database.models import (
@@ -46,11 +47,15 @@ from services.settings_service import (
 
 
 @pytest.fixture
-def isolated_db(tmp_path):
+def isolated_db(tmp_path, monkeypatch):
     path = tmp_path / "settings-test.db"
     engine = create_engine(f"sqlite:///{path.as_posix()}")
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(database_connection, "DB_PATH", path)
+    monkeypatch.setattr(database_connection, "engine", engine)
+    with factory.begin() as session:
+        session.add(ApplicationSetting(key="backup_directory", value=str(tmp_path / "backups")))
     yield path, engine, factory
     engine.dispose()
 
@@ -111,7 +116,7 @@ def test_scoped_public_apis_require_keyword_only_actor_context(isolated_db, tmp_
 def test_backup_permission_is_checked_before_filesystem_access(
     isolated_db, authenticated_actor_factory, tmp_path
 ):
-    _, _, factory = isolated_db
+    path, _, factory = isolated_db
     backup_directory = tmp_path / "backups"
     with factory.begin() as session:
         admin_context = authenticated_actor_factory(session)
@@ -134,6 +139,13 @@ def test_backup_permission_is_checked_before_filesystem_access(
                 tmp_path / "missing-active.db",
                 backup_directory,
                 actor_context=viewer,
+            )
+        with pytest.raises(AuthorizationError, match="backups.view"):
+            verify_backup(session, backup_directory / "missing.db", actor_context=viewer)
+        with pytest.raises(AuthorizationError, match="backups.restore"):
+            restore_backup(
+                session, path, backup_directory / "missing.db",
+                actor_context=viewer, confirmed=True,
             )
         assert not backup_directory.exists()
 
@@ -326,9 +338,8 @@ def test_backup_is_verified_and_restore_creates_safety_copy(isolated_db, tmp_pat
             actor_context=admin_context,
         )
 
-    result = create_backup(
-        factory(), path, backup_dir, actor_context=admin_context
-    )
+    with factory() as session:
+        result = create_backup(session, path, backup_dir, actor_context=admin_context)
     backup_path = Path(result["path"])
     assert result["integrity"] == "ok"
     assert result["sha256"] == hashlib.sha256(backup_path.read_bytes()).hexdigest()
@@ -336,6 +347,9 @@ def test_backup_is_verified_and_restore_creates_safety_copy(isolated_db, tmp_pat
         assert verify_backup(
             session, backup_path, actor_context=admin_context
         )["schema_compatible"]
+        assert [row["filename"] for row in list_backups(
+            session, backup_dir, actor_context=admin_context
+        )] == [backup_path.name]
 
     with factory.begin() as session:
         update_settings(
@@ -374,6 +388,7 @@ def test_restore_requires_confirmation_and_rejects_incompatible_database(isolate
     invalid = backup_dir / "invalid.db"
     with sqlite3.connect(invalid) as connection:
         connection.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+    before = path.read_bytes()
     with pytest.raises(BackupValidationError, match="compatibility"):
         restore_backup(
             factory(),
@@ -383,3 +398,68 @@ def test_restore_requires_confirmation_and_rejects_incompatible_database(isolate
             confirmed=True,
             backup_directory=backup_dir,
         )
+    assert path.read_bytes() == before
+    assert list(backup_dir.iterdir()) == [invalid]
+
+
+def test_backup_targets_and_directories_are_checked_before_file_operations(
+    isolated_db, tmp_path, admin_context
+):
+    active, _, factory = isolated_db
+    approved = tmp_path / "backups"
+    unrelated = tmp_path / "unrelated.db"
+    unrelated.write_bytes(b"Unrelated database fixture")
+    other_engine = create_engine(f"sqlite:///{unrelated.as_posix()}")
+    before = active.read_bytes()
+    try:
+        with factory() as session:
+            with pytest.raises(BackupValidationError, match="configured active database"):
+                create_backup(session, unrelated, approved, actor_context=admin_context)
+            with pytest.raises(BackupValidationError, match="configured active database"):
+                restore_backup(
+                    session, unrelated, approved / "source.db",
+                    actor_context=admin_context, confirmed=True,
+                )
+            with pytest.raises(BackupValidationError, match="engine"):
+                restore_backup(
+                    session, active, approved / "source.db",
+                    actor_context=admin_context, confirmed=True, engine=other_engine,
+                )
+            with pytest.raises(BackupValidationError, match="configured backup directory"):
+                verify_backup(session, approved / ".." / unrelated.name, actor_context=admin_context)
+            with pytest.raises(BackupValidationError, match="configured backup directory"):
+                list_backups(session, tmp_path, actor_context=admin_context)
+            with pytest.raises(BackupValidationError, match="configured backup directory"):
+                create_backup(session, active, tmp_path, actor_context=admin_context)
+        assert active.read_bytes() == before
+        assert unrelated.read_bytes() == b"Unrelated database fixture"
+        assert not approved.exists()
+    finally:
+        other_engine.dispose()
+
+
+def test_failed_restore_replacement_preserves_active_and_retains_safety_copy(
+    isolated_db, tmp_path, admin_context, monkeypatch
+):
+    from services import backup_management_service
+
+    active, _, factory = isolated_db
+    approved = tmp_path / "backups"
+    with factory() as session:
+        backup_path = Path(create_backup(session, active, actor_context=admin_context)["path"])
+    with factory.begin() as session:
+        update_settings(session, {"factory_name": "Active Data"}, actor_context=admin_context)
+    before = active.read_bytes()
+
+    def reject_replace(source, target):
+        assert target == active
+        raise OSError("Test replacement failure")
+
+    monkeypatch.setattr(backup_management_service.os, "replace", reject_replace)
+    with factory() as session, pytest.raises(OSError, match="replacement failure"):
+        restore_backup(
+            session, active, backup_path, actor_context=admin_context, confirmed=True,
+        )
+    assert active.read_bytes() == before
+    assert len(list(approved.glob("*.db"))) == 2
+    assert not list(tmp_path.glob(".*-restore-*.db"))

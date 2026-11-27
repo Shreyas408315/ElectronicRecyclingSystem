@@ -13,10 +13,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from ui.widgets import BoundedDialog, DataGrid, scroll_form_body
 
 from database.connection import get_db
 from services.customer_service import get_customer_by_id
-from services.security_service import AuthorizationError, current_actor_context
+from services.security_service import AuthorizationError, actor_has_permission, current_actor_context
 from services.sales_order_service import get_customer_sales_orders
 from services.sales_invoice_service import get_customer_sales_invoices
 from services.customer_receipt_service import (
@@ -29,7 +30,7 @@ from services.customer_receipt_service import (
 from utils.validators import format_currency
 
 
-class CustomerDetailDialog(QDialog):
+class CustomerDetailDialog(BoundedDialog):
     customer_modified = Signal(int)
 
     def __init__(self, parent=None, customer_id: int = 0):
@@ -43,69 +44,20 @@ class CustomerDetailDialog(QDialog):
 
     def _load_data(self):
         self.access_error = None
+        self.customer_data = None
+        self.financial_summary = {}
+        self.sales_order_data = []
+        self.sales_invoice_data = []
+        self.receipt_data = []
+        self.statement_data = []
+        self.can_view_sales = self.can_view_invoices = self.can_view_receipts = False
+        actor = current_actor_context()
         try:
-            actor_context = current_actor_context()
-            if actor_context is None:
-                raise AuthorizationError("Sign in is required.")
             with get_db() as db:
-                customer = get_customer_by_id(
-                    db, self.customer_id, actor_context=actor_context
-                )
+                customer = get_customer_by_id(db, self.customer_id, actor_context=actor)
                 if customer is None:
-                    self.customer_data = None
-                    self.financial_summary = {}
-                    self.sales_invoice_data = []
-                    self.sales_order_data = []
-                    self.receipt_data = []
-                    self.statement_data = []
                     return
-                sales_orders = get_customer_sales_orders(
-                    db, self.customer_id, actor_context=actor_context
-                )
-                self.financial_summary = get_customer_financial_summary(
-                    db, self.customer_id, actor_context=actor_context
-                )
-                self.sales_invoice_data = [
-                    (
-                        invoice.invoice_code,
-                        invoice.invoice_date,
-                        invoice.due_date,
-                        invoice.grand_total,
-                        calculate_invoice_balance(
-                            db, invoice.id, actor_context=actor_context
-                        )["received"],
-                        calculate_invoice_balance(
-                            db, invoice.id, actor_context=actor_context
-                        )["balance"],
-                        calculate_invoice_balance(
-                            db, invoice.id, actor_context=actor_context
-                        )["payment_status"],
-                    )
-                    for invoice in get_customer_sales_invoices(
-                        db, self.customer_id, actor_context=actor_context
-                    )
-                    if invoice.status in ("Issued", "Partially Paid", "Paid", "Overdue")
-                ]
-                self.receipt_data = [
-                    (
-                        receipt,
-                        get_customer_receipt_summary(
-                            db, receipt, actor_context=actor_context
-                        ),
-                    )
-                    for receipt in list_customer_receipts(
-                        db, actor_context=actor_context,
-                        customer_id=self.customer_id, status="ALL"
-                    )
-                ]
-                self.statement_data = get_customer_statement(
-                    db, self.customer_id, actor_context=actor_context
-                )
-                self.sales_order_data = [
-                    (order.order_code, order.order_date, order.status, order.grand_total)
-                    for order in sales_orders
-                ]
-                self.customer_data = None if customer is None else {
+                self.customer_data = {
                     "id": customer.id,
                     "code": customer.customer_code,
                     "name": customer.customer_name,
@@ -134,20 +86,78 @@ class CustomerDetailDialog(QDialog):
                 }
         except AuthorizationError as error:
             self.access_error = str(error)
-            self.customer_data = None
-            self.financial_summary = {}
-            self.sales_invoice_data = []
-            self.sales_order_data = []
-            self.receipt_data = []
-            self.statement_data = []
-        if self.customer_data is None:
-            self.financial_summary = {}
-            self.receipt_data = []
-            self.statement_data = []
+            return
+        with get_db() as db:
+            if actor_has_permission(actor, "sales.view", db_session=db):
+                try:
+                    self.sales_order_data = [
+                        (order.order_code, order.order_date, order.status, order.grand_total)
+                        for order in get_customer_sales_orders(db, self.customer_id, actor_context=actor)
+                    ]
+                    self.can_view_sales = True
+                except AuthorizationError:
+                    pass
+            can_view_receipts = actor_has_permission(actor, "receipts.view", db_session=db)
+            if actor_has_permission(actor, "invoices.view", db_session=db):
+                try:
+                    invoices = get_customer_sales_invoices(db, self.customer_id, actor_context=actor)
+                    rows = []
+                    for invoice in invoices:
+                        if invoice.status != "Issued":
+                            continue
+                        balance = {}
+                        if can_view_receipts:
+                            try:
+                                balance = calculate_invoice_balance(db, invoice.id, actor_context=actor)
+                            except AuthorizationError:
+                                can_view_receipts = False
+                                rows = [(*row[:4], None, None, None) for row in rows]
+                        rows.append((
+                            invoice.invoice_code, invoice.invoice_date, invoice.due_date,
+                            invoice.grand_total, balance.get("received"), balance.get("balance"),
+                            balance.get("payment_status"),
+                        ))
+                    self.sales_invoice_data = rows
+                    self.can_view_invoices = True
+                except AuthorizationError:
+                    pass
+            if can_view_receipts:
+                try:
+                    summary = get_customer_financial_summary(db, self.customer_id, actor_context=actor)
+                    receipts = []
+                    for receipt in list_customer_receipts(
+                        db, actor_context=actor, customer_id=self.customer_id, status="ALL",
+                    ):
+                        totals = get_customer_receipt_summary(db, receipt, actor_context=actor)
+                        receipts.append((
+                            receipt.receipt_code, receipt.receipt_date, format_currency(receipt.amount_received),
+                            format_currency(totals["allocated_amount"]),
+                            format_currency(totals["unallocated_amount"]),
+                            receipt.payment_method, receipt.status,
+                        ))
+                    statement = get_customer_statement(db, self.customer_id, actor_context=actor)
+                except AuthorizationError:
+                    self.sales_invoice_data = [(*row[:4], None, None, None) for row in self.sales_invoice_data]
+                else:
+                    self.financial_summary = summary
+                    self.receipt_data = receipts
+                    self.statement_data = statement
+                    self.can_view_receipts = True
+
+    def _refresh(self):
+        self._load_data()
+        self._init_ui()
 
     def _init_ui(self):
-        layout = QVBoxLayout(self)
+        layout = self.layout() or QVBoxLayout(self)
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
         if not self.customer_data:
+            self.tabs = None
             message = self.access_error or "Customer record was not found."
             layout.addWidget(QLabel(f"Customer details unavailable: {message}"))
             close = QPushButton("Close")
@@ -207,18 +217,25 @@ class CustomerDetailDialog(QDialog):
         if payment_terms == "Custom":
             payment_terms += f" ({data['custom_payment_days'] or 0} days)"
         financial_fields = [
-            ("Original opening receivable", format_currency(self.financial_summary["original_opening_receivable"])),
-            ("Remaining opening receivable", format_currency(self.financial_summary["remaining_opening_receivable"])),
-            ("Issued invoice receivables", format_currency(self.financial_summary["issued_invoice_receivables"])),
-            ("Total posted receipts", format_currency(self.financial_summary["total_posted_receipts"])),
-            ("Unallocated customer advances", format_currency(self.financial_summary["unallocated_advances"])),
-            ("Total outstanding receivables", format_currency(self.financial_summary["total_outstanding_receivables"])),
-            ("Net customer balance", format_currency(self.financial_summary["net_customer_balance"])),
+            ("Original opening receivable", format_currency(data["opening_balance"])),
+        ]
+        if self.can_view_receipts:
+            financial_fields.extend((label, format_currency(self.financial_summary[key]))
+                for label, key in (
+                    ("Remaining opening receivable", "remaining_opening_receivable"),
+                    ("Issued invoice receivables", "issued_invoice_receivables"),
+                    ("Total posted receipts", "total_posted_receipts"),
+                    ("Unallocated customer advances", "unallocated_advances"),
+                    ("Total outstanding receivables", "total_outstanding_receivables"),
+                    ("Net customer balance", "net_customer_balance"),
+                )
+            )
+        financial_fields.extend([
             ("Credit limit", "Not set" if data["credit_limit"] is None else format_currency(data["credit_limit"])),
             ("Payment terms", payment_terms),
             ("Preferred payment method", data["preferred_payment_method"]),
             ("Account status", "Active" if data["is_active"] else "Inactive"),
-        ]
+        ])
         for index, (label, value) in enumerate(financial_fields):
             row, col = divmod(index, 2)
             finance_layout.addWidget(QLabel(f"<b>{label}:</b>"), row, col * 2)
@@ -241,7 +258,7 @@ class CustomerDetailDialog(QDialog):
         sales_note.setObjectName("muted")
         sales_note.setWordWrap(True)
         sales_layout.addWidget(sales_note)
-        sales_table = QTableWidget(len(self.sales_order_data), 4)
+        sales_table = DataGrid(len(self.sales_order_data), 4)
         sales_table.setHorizontalHeaderLabels(["Order ID", "Order date", "Status", "Order total"])
         sales_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         sales_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
@@ -253,7 +270,7 @@ class CustomerDetailDialog(QDialog):
         sales_layout.addWidget(sales_table)
         if not self.sales_order_data:
             sales_layout.addWidget(QLabel("No sales orders are recorded for this customer."))
-        self.tabs.addTab(sales_tab, "Sales History")
+        self.tabs.setTabEnabled(self.tabs.addTab(sales_tab, "Sales History"), self.can_view_sales)
 
         invoice_tab = QWidget()
         invoice_layout = QVBoxLayout(invoice_tab)
@@ -263,7 +280,7 @@ class CustomerDetailDialog(QDialog):
         invoice_note.setObjectName("muted")
         invoice_note.setWordWrap(True)
         invoice_layout.addWidget(invoice_note)
-        invoice_table = QTableWidget(len(self.sales_invoice_data), 7)
+        invoice_table = DataGrid(len(self.sales_invoice_data), 7)
         invoice_table.setHorizontalHeaderLabels([
             "Invoice ID", "Invoice date", "Due date", "Invoice total",
             "Received", "Outstanding", "Payment status",
@@ -272,13 +289,13 @@ class CustomerDetailDialog(QDialog):
         invoice_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         for row, values in enumerate(self.sales_invoice_data):
             for col, value in enumerate(values):
-                rendered = format_currency(value) if col in (3, 4, 5) else str(value or "—")
+                rendered = format_currency(value) if col in (3, 4, 5) and value is not None else str(value or "—")
                 invoice_table.setItem(row, col, QTableWidgetItem(rendered))
         invoice_table.setEditTriggers(QTableWidget.NoEditTriggers)
         invoice_layout.addWidget(invoice_table)
         if not self.sales_invoice_data:
             invoice_layout.addWidget(QLabel("No issued invoices are recorded for this customer."))
-        self.tabs.addTab(invoice_tab, "Invoice History")
+        self.tabs.setTabEnabled(self.tabs.addTab(invoice_tab, "Invoice History"), self.can_view_invoices)
 
         payment_tab = QWidget()
         payment_layout = QVBoxLayout(payment_tab)
@@ -288,26 +305,19 @@ class CustomerDetailDialog(QDialog):
         )
         payment_note.setWordWrap(True)
         payment_layout.addWidget(payment_note)
-        receipt_table = QTableWidget(len(self.receipt_data), 7)
+        receipt_table = DataGrid(len(self.receipt_data), 7)
         receipt_table.setHorizontalHeaderLabels([
             "Receipt ID", "Date", "Amount", "Allocated", "Advance", "Method", "Status",
         ])
         receipt_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         receipt_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        for row, (receipt, summary) in enumerate(self.receipt_data):
-            values = (
-                receipt.receipt_code, receipt.receipt_date,
-                format_currency(receipt.amount_received),
-                format_currency(summary["allocated_amount"]),
-                format_currency(summary["unallocated_amount"]),
-                receipt.payment_method, receipt.status,
-            )
+        for row, values in enumerate(self.receipt_data):
             for col, value in enumerate(values):
                 receipt_table.setItem(row, col, QTableWidgetItem(str(value)))
         receipt_table.setEditTriggers(QTableWidget.NoEditTriggers)
         payment_layout.addWidget(receipt_table)
         payment_layout.addWidget(QLabel("Customer statement"))
-        statement_table = QTableWidget(len(self.statement_data), 6)
+        statement_table = DataGrid(len(self.statement_data), 6)
         statement_table.setHorizontalHeaderLabels([
             "Date", "Reference", "Description", "Debit", "Credit", "Status",
         ])
@@ -323,12 +333,16 @@ class CustomerDetailDialog(QDialog):
         statement_table.setEditTriggers(QTableWidget.NoEditTriggers)
         payment_layout.addWidget(statement_table)
         payment_layout.addStretch()
-        self.tabs.addTab(payment_tab, "Payment History")
+        self.tabs.setTabEnabled(self.tabs.addTab(payment_tab, "Payment History"), self.can_view_receipts)
         layout.addWidget(self.tabs, 1)
         footer = QHBoxLayout()
         footer.addStretch()
+        refresh = QPushButton("Refresh")
+        refresh.clicked.connect(self._refresh)
+        footer.addWidget(refresh)
         close = QPushButton("Close")
         close.setObjectName("secondaryButton")
         close.clicked.connect(self.accept)
         footer.addWidget(close)
         layout.addLayout(footer)
+        scroll_form_body(layout)

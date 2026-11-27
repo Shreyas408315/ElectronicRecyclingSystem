@@ -6,12 +6,20 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from database.models import (
+    Customer,
     CustomerReceipt,
+    CustomerReceiptAllocation,
     CustomerReceiptHistory,
+    PaymentAccount,
     PaymentTransactionReferenceScope,
+    Purchase,
+    SalesInvoice,
+    Supplier,
     SupplierPayment,
+    SupplierPaymentAllocation,
     SupplierPaymentHistory,
 )
+from services.security_service import ActorContext, require_permission
 
 
 CENT = Decimal("0.01")
@@ -23,6 +31,53 @@ PAYMENT_METHODS = (
 
 class PaymentValidationError(ValueError):
     """Raised when a receipt, payment, or allocation violates a financial rule."""
+
+
+def list_payment_party_choices(
+    session: Session, *, customer_side: bool, actor_context: ActorContext,
+) -> list[tuple[int, str, str]]:
+    require_permission(
+        actor_context, "receipts.view" if customer_side else "supplier_payments.view", db_session=session
+    )
+    columns = (
+        (Customer.id, Customer.customer_code, Customer.customer_name) if customer_side
+        else (Supplier.id, Supplier.supplier_code, Supplier.business_name)
+    )
+    return [tuple(row) for row in session.execute(select(*columns).order_by(columns[2], columns[0]))]
+
+
+def list_payment_account_labels(
+    session: Session, *, customer_side: bool, actor_context: ActorContext,
+) -> list[str]:
+    prefix = "receipts" if customer_side else "supplier_payments"
+    require_permission(actor_context, f"{prefix}.view", db_session=session)
+    require_permission(actor_context, f"{prefix}.manage", db_session=session)
+    return list(session.scalars(
+        select(PaymentAccount.display_name)
+        .where(PaymentAccount.is_active.is_(True))
+        .order_by(PaymentAccount.display_name)
+    ))
+
+
+def get_payment_allocation_labels(
+    session: Session, transaction_id: int, *, customer_side: bool, actor_context: ActorContext,
+) -> dict[int, str]:
+    require_permission(
+        actor_context, "receipts.view" if customer_side else "supplier_payments.view", db_session=session
+    )
+    if customer_side:
+        statement = (
+            select(CustomerReceiptAllocation.id, SalesInvoice.invoice_code)
+            .join(SalesInvoice, SalesInvoice.id == CustomerReceiptAllocation.invoice_id)
+            .where(CustomerReceiptAllocation.receipt_id == transaction_id)
+        )
+    else:
+        statement = (
+            select(SupplierPaymentAllocation.id, Purchase.purchase_code)
+            .join(Purchase, Purchase.id == SupplierPaymentAllocation.purchase_id)
+            .where(SupplierPaymentAllocation.payment_id == transaction_id)
+        )
+    return dict(session.execute(statement).all())
 
 
 def money(value: object, label: str, *, positive: bool = False) -> Decimal:

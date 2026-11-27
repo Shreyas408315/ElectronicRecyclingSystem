@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QHeaderView, QGroupBox,
     QWidget, QFrame, QMessageBox, QFileDialog, QScrollArea, QGridLayout
 )
+from ui.widgets import BoundedDialog, DataGrid
 from database.connection import get_db
 from database.models import Purchase
 from services.purchase_service import get_purchase_by_id
@@ -15,7 +16,7 @@ from services.pdf_receipt_service import generate_purchase_receipt_pdf
 from utils.validators import format_currency
 
 
-class PurchaseDetailDialog(QDialog):
+class PurchaseDetailDialog(BoundedDialog):
     """Dialog showing detailed inward purchase voucher, items, freight breakdown, and PDF export."""
 
     def __init__(self, parent=None, purchase_id: int = 0):
@@ -170,7 +171,7 @@ class PurchaseDetailDialog(QDialog):
         i_layout = QVBoxLayout(group_items)
         i_layout.setContentsMargins(16, 14, 16, 14)
 
-        self.table_items = QTableWidget(0, 8)
+        self.table_items = DataGrid(0, 8)
         self.table_items.setHorizontalHeaderLabels([
             "#", "Appliance Category", "Brand & Model", "Qty", "Unit", "Weight (kg)", "Rate (₹)", "Line Total (₹)"
         ])

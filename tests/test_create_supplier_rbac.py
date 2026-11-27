@@ -45,6 +45,7 @@ def test_create_supplier_denials_are_audited_and_do_not_write(authenticated_acto
         with pytest.raises(AuthorizationError):
             create_supplier(session, _payload(), actor_context=clerk_context)
         assert session.query(Supplier).count() == 0
+        session.commit()
         assert session.query(UserAuditEvent).filter_by(user_id=clerk.id, action="authorization_denied").count() == 1
         expired = authenticate(session, "fixture-admin", "Fixture-admin-password-2026!", timeout_minutes=0)
         with pytest.raises(AuthorizationError):
@@ -59,6 +60,7 @@ def test_create_supplier_denials_are_audited_and_do_not_write(authenticated_acto
         session.query(UserRole).filter_by(user_id=revoked.id).delete(); session.commit()
         with pytest.raises(AuthorizationError):
             create_supplier(session, _payload(), actor_context=revoked_context)
+        session.commit()
         assert session.query(UserAuditEvent).filter_by(user_id=revoked.id, action="authorization_denied").count() == 1
         logout(session, actor_context=authenticated_actor)
         with pytest.raises(AuthorizationError):

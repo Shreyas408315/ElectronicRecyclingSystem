@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
 )
+from ui.widgets import BoundedDialog, DataGrid, scroll_form_body
 
 from database.connection import get_db
 from database.models import InventoryItem
@@ -34,11 +35,11 @@ from services.inventory_service import (
     transfer_inventory_location,
     update_inventory_item,
 )
-from services.security_service import AuthorizationError, current_actor_context, require_permission
+from services.security_service import actor_has_permission, AuthorizationError, current_actor_context
 from services.sales_order_service import get_inventory_sales_order_activity
 
 
-class InventoryItemDialog(QDialog):
+class InventoryItemDialog(BoundedDialog):
     item_saved = Signal(int)
 
     def __init__(self, parent=None, item: InventoryItem | None = None):
@@ -135,6 +136,7 @@ class InventoryItemDialog(QDialog):
         buttons.addWidget(save)
         buttons.addWidget(cancel)
         layout.addLayout(buttons)
+        scroll_form_body(layout)
         self.btn_save.setEnabled(
             self._has_permission("inventory.manage")
         )
@@ -211,18 +213,11 @@ class InventoryItemDialog(QDialog):
 
     @staticmethod
     def _has_permission(permission_code: str) -> bool:
-        actor_context = current_actor_context()
-        if actor_context is None:
-            return False
-        try:
-            with get_db() as db:
-                require_permission(actor_context, permission_code, db_session=db)
-            return True
-        except AuthorizationError:
-            return False
+        with get_db() as session:
+            return actor_has_permission(current_actor_context(), permission_code, db_session=session)
 
 
-class StockMovementDialog(QDialog):
+class StockMovementDialog(BoundedDialog):
     movement_saved = Signal(int)
 
     def __init__(self, parent=None, inventory_item_id: int = 0):
@@ -316,6 +311,7 @@ class StockMovementDialog(QDialog):
         buttons.addWidget(save)
         buttons.addWidget(cancel)
         layout.addLayout(buttons)
+        scroll_form_body(layout)
         self.btn_save.setEnabled(
             bool(item_choices) and self._has_permission("inventory.adjust")
         )
@@ -427,18 +423,11 @@ class StockMovementDialog(QDialog):
 
     @staticmethod
     def _has_permission(permission_code: str) -> bool:
-        actor_context = current_actor_context()
-        if actor_context is None:
-            return False
-        try:
-            with get_db() as db:
-                require_permission(actor_context, permission_code, db_session=db)
-            return True
-        except AuthorizationError:
-            return False
+        with get_db() as session:
+            return actor_has_permission(current_actor_context(), permission_code, db_session=session)
 
 
-class InventoryDetailDialog(QDialog):
+class InventoryDetailDialog(BoundedDialog):
     def __init__(self, parent=None, item_id: int = 0):
         super().__init__(parent)
         self.setWindowTitle("Inventory Item Details")
@@ -538,7 +527,7 @@ class InventoryDetailDialog(QDialog):
             source_layout.addWidget(QLabel("No dismantling source movements recorded."))
         layout.addWidget(source_group)
 
-        history = QTableWidget(len(movements), 10)
+        history = DataGrid(len(movements), 10)
         history.setHorizontalHeaderLabels([
             "Movement", "Type", "Quantity", "Weight kg", "Previous", "New",
             "Date", "Reference", "Reason", "User",
@@ -582,3 +571,4 @@ class InventoryDetailDialog(QDialog):
         close = QPushButton("Close")
         close.clicked.connect(self.accept)
         layout.addWidget(close, alignment=Qt.AlignRight)
+        scroll_form_body(layout)

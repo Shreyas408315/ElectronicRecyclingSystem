@@ -118,6 +118,7 @@ def test_customer_role_mapping_and_accounts_view_only_enforcement(customer_db):
     with pytest.raises(AuthorizationError, match="customers.manage"):
         create_customer(session, _payload(), actor_context=account_context)
     assert session.scalar(select(Customer.id)) is None
+    session.commit()
     assert session.scalar(
         select(UserAuditEvent.id).where(
             UserAuditEvent.action == "authorization_denied"

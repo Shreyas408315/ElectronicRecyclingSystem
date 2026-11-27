@@ -14,7 +14,8 @@ from services.accounting_common import (
     AccountingValidationError,
     accounting_date,
     accounting_money,
-    _get_open_period,
+    _ensure_open_period,
+    _find_accounting_period,
     _require_active_account,
 )
 from services.security_service import ActorContext, require_permission
@@ -86,7 +87,7 @@ def create_draft_journal(
 ) -> JournalEntry:
     require_permission(actor_context, "accounting.manage", db_session=session)
     day = accounting_date(journal_date, "Journal date")
-    _get_open_period(session, day)
+    _ensure_open_period(session, day)
     text = str(description or "").strip()
     if not text:
         raise AccountingValidationError("Journal description is required.")
@@ -147,7 +148,7 @@ def update_draft_journal(
     if journal.status != "Draft" or journal.source_module != "Manual":
         raise AccountingValidationError("Only a manual draft journal can be edited.")
     day = accounting_date(journal_date, "Journal date")
-    _get_open_period(session, day)
+    _ensure_open_period(session, day)
     text = str(description or "").strip()
     if not text:
         raise AccountingValidationError("Journal description is required.")
@@ -188,12 +189,20 @@ def validate_journal(
             "party_id": line.party_id, "source_reference": line.source_reference,
         } for line in journal.lines],
     )
+    period = _find_accounting_period(session, journal.journal_date)
+    if period is None:
+        period_error = "No accounting period is configured for the journal date."
+    elif period.status != "Open":
+        period_error = f"Accounting period {period.period_name} is closed."
+    else:
+        period_error = None
     return {
         "balanced": debit_total == credit_total,
         "debit_total": debit_total,
         "credit_total": credit_total,
         "line_count": len(normalized),
-        "period": _get_open_period(session, journal.journal_date),
+        "period": period,
+        "period_error": period_error,
     }
 
 
@@ -207,7 +216,7 @@ def post_journal(
         raise AccountingValidationError(f"Journal #{journal_id} does not exist.")
     if journal.status != "Draft":
         raise AccountingValidationError("Only a draft journal can be posted.")
-    _get_open_period(session, journal.journal_date)
+    _ensure_open_period(session, journal.journal_date)
     _normalized_lines(session, [{
         "account_id": line.account_id, "debit": line.debit, "credit": line.credit,
         "description": line.description, "party_type": line.party_type,
@@ -259,7 +268,7 @@ def reverse_journal(
             f"Journal {original.journal_number} already has reversal {existing.journal_number}."
         )
     day = accounting_date(reversal_date or date.today(), "Reversal date")
-    _get_open_period(session, day)
+    _ensure_open_period(session, day)
     reverse_lines = [{
         "account_id": line.account_id,
         "description": f"Reversal: {line.description}" if line.description else reason_text,
@@ -364,7 +373,7 @@ def _create_posted_source_journal(
         actor_context, authorization_permission, db_session=session
     )
     day = accounting_date(journal_date, "Journal date")
-    _get_open_period(session, day)
+    _ensure_open_period(session, day)
     normalized, debit_total, credit_total = _normalized_lines(session, lines)
     if reversal_of_id is None:
         expected_day, expected_description, expected_reference, expected_lines, _ = (

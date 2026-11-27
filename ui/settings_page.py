@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox,
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from ui.widgets import BoundedDialog, DataGrid, scroll_form_body
 import database.connection as db_connection
 from database.models import ApplicationSetting
 from services.backup_management_service import (
@@ -50,6 +51,7 @@ from services.settings_service import (
     update_settings,
 )
 from services.security_service import (
+    actor_has_permission,
     ActorContext,
     AuthorizationError,
     current_actor_context,
@@ -102,14 +104,8 @@ def _actor_context() -> ActorContext:
 
 
 def _has_permission(permission_code: str) -> bool:
-    try:
-        with db_connection.get_db() as session:
-            require_permission(
-                _actor_context(), permission_code, db_session=session
-            )
-        return True
-    except AuthorizationError:
-        return False
+    with db_connection.get_db() as session:
+        return actor_has_permission(current_actor_context(), permission_code, db_session=session)
 
 
 def _backup_directory(session, permission: str, actor_context: ActorContext) -> Path:
@@ -140,17 +136,35 @@ class SettingsPage(QWidget):
         self.payment_accounts_tab = PaymentAccountsTab()
         self.documents_tab = DocumentsTab()
         self.backups_tab = BackupsTab()
-        self.tabs.addTab(self.configuration_tab, "Factory & Preferences")
+        self.tabs.addTab(self.configuration_tab, "Factory && Preferences")
         self.tabs.addTab(self.payment_accounts_tab, "Payment Accounts")
         self.tabs.addTab(self.documents_tab, "Documents")
-        self.tabs.addTab(self.backups_tab, "Backup & Restore")
+        self.tabs.addTab(self.backups_tab, "Backup && Restore")
         layout.addWidget(self.tabs)
+        self.configuration_tab.storage_changed.connect(self._reload_storage_tabs)
+
+    def _reload_storage_tabs(self):
+        for tab, permission in (
+            (self.documents_tab, "documents.view"),
+            (self.backups_tab, "backups.view"),
+        ):
+            tab.clear_protected_data()
+            if _has_permission(permission):
+                tab.load_data()
 
     def load_data(self):
-        self.configuration_tab.load_data()
-        self.payment_accounts_tab.load_data()
-        self.documents_tab.load_data()
-        self.backups_tab.load_data()
+        for index, (tab, permission) in enumerate((
+            (self.configuration_tab, "settings.view"),
+            (self.payment_accounts_tab, "settings.view"),
+            (self.documents_tab, "documents.view"),
+            (self.backups_tab, "backups.view"),
+        )):
+            allowed = _has_permission(permission)
+            self.tabs.setTabEnabled(index, allowed)
+            if allowed:
+                tab.load_data()
+            else:
+                tab.clear_protected_data()
 
     def clear_protected_data(self):
         self.configuration_tab.clear_protected_data()
@@ -160,10 +174,14 @@ class SettingsPage(QWidget):
 
 
 class ConfigurationTab(QWidget):
+    storage_changed = Signal()
+    _STORAGE_KEYS = ("document_storage_path", "backup_directory")
+
     def __init__(self):
         super().__init__()
         root = QVBoxLayout(self)
         self.fields: dict[str, QLineEdit] = {}
+        self._storage_paths = ("", "")
         self.storage_buttons: list[QPushButton] = []
         self.access_note = QLabel()
         self.access_note.setObjectName("muted")
@@ -175,7 +193,7 @@ class ConfigurationTab(QWidget):
             field.setMaxLength(SETTING_RULES[key][0])
             self.fields[key] = field
             row.addWidget(field)
-            if key in {"document_storage_path", "backup_directory"}:
+            if key in self._STORAGE_KEYS:
                 browse = QPushButton("Browse…")
                 browse.clicked.connect(lambda _checked=False, target=field: self._browse(target))
                 row.addWidget(browse)
@@ -186,7 +204,7 @@ class ConfigurationTab(QWidget):
         self.save_button.clicked.connect(self.save)
         self.save_button.setVisible(False)
         root.addWidget(self.save_button)
-        root.addStretch()
+        scroll_form_body(root)
         for field in self.fields.values():
             field.setReadOnly(True)
         for button in self.storage_buttons:
@@ -206,6 +224,7 @@ class ConfigurationTab(QWidget):
                 )
             for key, field in self.fields.items():
                 field.setText(values.get(key) or "")
+            self._storage_paths = tuple(self.fields[key].text() for key in self._STORAGE_KEYS)
             can_manage = _has_permission("settings.manage")
             self.save_button.setVisible(can_manage)
             for field in self.fields.values():
@@ -223,6 +242,7 @@ class ConfigurationTab(QWidget):
             QMessageBox.critical(self, "Unable to load settings", str(exc))
 
     def clear_protected_data(self):
+        self._storage_paths = ("", "")
         for field in self.fields.values():
             field.clear()
             field.setReadOnly(True)
@@ -240,14 +260,21 @@ class ConfigurationTab(QWidget):
                     actor_context=_actor_context(),
                     reason="Updated from Settings page",
                 )
+            paths = tuple(values[key].strip() for key in self._STORAGE_KEYS)
+            if paths != self._storage_paths:
+                self._storage_paths = paths
+                self.storage_changed.emit()
             QMessageBox.information(self, "Settings saved", "Configuration was saved and audited.")
+        except AuthorizationError as exc:
+            self.clear_protected_data()
+            self.access_note.setText(str(exc))
         except (SettingsValidationError, OSError) as exc:
             QMessageBox.warning(self, "Invalid settings", str(exc))
         except Exception as exc:
             QMessageBox.critical(self, "Could not save settings", str(exc))
 
 
-class PaymentAccountDialog(QDialog):
+class PaymentAccountDialog(BoundedDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Add Payment Account")
@@ -322,7 +349,7 @@ class PaymentAccountsTab(QWidget):
         actions.addWidget(self.deactivate_button)
         actions.addStretch()
         root.addLayout(actions)
-        self.table = QTableWidget(0, 7)
+        self.table = DataGrid(0, 7)
         self.table.setHorizontalHeaderLabels([
             "Name", "Type", "Bank", "Holder", "Masked reference", "IFSC", "Accounting mapping",
         ])
@@ -358,19 +385,15 @@ class PaymentAccountsTab(QWidget):
         self.table.setRowCount(len(accounts))
         for row, account in enumerate(accounts):
             mapping_name = str(account.account_mapping_id or "")
+            display_name = account.display_name if account.is_active else f"{account.display_name} (inactive)"
             values = (
-                account.display_name, account.account_type, account.bank_name or "",
+                display_name, account.account_type, account.bank_name or "",
                 account.account_holder or "", account.account_identifier or "",
                 account.ifsc or "", mapping_name,
             )
             for column, value in enumerate(values):
                 self.table.setItem(row, column, QTableWidgetItem(str(value)))
             self.table.item(row, 0).setData(256, account.id)
-            if not account.is_active:
-                for column in range(self.table.columnCount()):
-                    self.table.item(row, column).setText(
-                        self.table.item(row, column).text() + (" (inactive)" if column == 0 else "")
-                    )
 
     def clear_protected_data(self):
         self.table.setRowCount(0)
@@ -438,7 +461,7 @@ class DocumentsTab(QWidget):
         ):
             actions.addWidget(widget)
         root.addLayout(actions)
-        self.table = QTableWidget(0, 8)
+        self.table = DataGrid(0, 8)
         self.table.setHorizontalHeaderLabels([
             "Document ID", "File name", "Category", "Related record",
             "Uploaded", "Size", "Checksum", "Status",
@@ -637,12 +660,14 @@ class BackupsTab(QWidget):
             buttons.addWidget(button)
         buttons.addStretch()
         root.addLayout(buttons)
-        self.table = QTableWidget(0, 5)
+        self.table = DataGrid(0, 5)
         self.table.setHorizontalHeaderLabels(["Filename", "Size", "SHA-256", "Integrity", "Path"])
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         root.addWidget(self.table)
         self.records: list[dict[str, object]] = []
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.itemSelectionChanged.connect(self._update_selection_actions)
         self.access_note = QLabel()
         self.access_note.setObjectName("muted")
         root.addWidget(self.access_note)
@@ -679,6 +704,7 @@ class BackupsTab(QWidget):
                 for column, value in enumerate(values):
                     self.table.setItem(row, column, QTableWidgetItem(str(value)))
                 self.table.item(row, 0).setData(256, record["path"])
+            self._update_selection_actions()
         except AuthorizationError as exc:
             self.clear_protected_data()
             self.access_note.setText(str(exc))
@@ -716,10 +742,17 @@ class BackupsTab(QWidget):
             QMessageBox.critical(self, "Backup failed", str(exc))
 
     def _selected_path(self) -> Path | None:
-        row = self.table.currentRow()
-        if row < 0:
-            return None
-        return Path(str(self.table.item(row, 0).data(256)))
+        rows = self.table.selectionModel().selectedRows()
+        cell = self.table.item(rows[0].row(), 0) if rows else None
+        return Path(cell.data(256)) if cell is not None and cell.data(256) else None
+
+    def _update_selection_actions(self):
+        path = self._selected_path()
+        self.verify_button.setEnabled(path is not None)
+        self.restore_button.setEnabled(any(
+            record["path"] == str(path) and record["schema_compatible"]
+            for record in self.records
+        ))
 
     def verify_selected(self):
         path = self._selected_path()
